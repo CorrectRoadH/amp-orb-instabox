@@ -1,0 +1,19 @@
+[Unit]
+Description=Amp Instabox orb provider
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=amp-orb
+StateDirectory=amp-orb-instabox
+Environment=HOME=/var/lib/amp-orb-instabox
+EnvironmentFile=/etc/amp-orb-instabox/provider.env
+ExecStartPre=/opt/amp-orb-instabox/amp-orb-instabox.mjs image sync
+ExecStart=/usr/local/bin/amp orb provider /opt/amp-orb-instabox/amp-orb-instabox.mjs
+TimeoutStartSec=50min
+Restart=on-failure
+RestartSec=30s
+
+[Install]
+WantedBy=multi-user.target

@@ -41,7 +41,7 @@ amp orb provider ──(env: ORB_*)──▶ amp-orb-instabox dispatch ──▶
 | Amp value | instabox object |
 | --- | --- |
 | `ORB_ID` (`amp-<thread id>`) | Sandbox named `ORB_ID` lowercased, metadata `managed-by=amp-orb-instabox`, `orb-id=<ORB_ID>`. Names are 1–63 chars; `amp-` + a UUID fits. |
-| `ORB_IMAGE` | Base snapshot `aoi-img-<first 12 hex of sha256(image ref)>`, imported by `image sync` |
+| `ORB_IMAGE` | Base snapshots `aoi-img-<first 12 hex of sha256(image ref)>-<digest12>`, imported by `image sync` |
 | `ORB_SNAPSHOT_ID` | Snapshots `aoi-snap-<sanitized id>-<unix seconds>`; the newest `ready` one wins |
 
 Sanitizing maps any character outside `[A-Za-z0-9._-]` to `-` and appends 8 hex of the sha256 of the raw ID when anything was changed or the name would exceed 128 chars.
@@ -56,14 +56,14 @@ A snapshot ID gets a new timestamped name on every save because instabox snapsho
    - `running`: go to step 3.
    - `suspended`: `instabox resume` (memory and processes come back).
    - `stopped`: `instabox start`.
-   - transitional states (`creating`, `starting`, `resuming`, `suspending`, `stopping`): `instabox wait` until it settles, then re-evaluate.
+   - transitional states: `instabox wait` for `creating`, `starting` and `resuming`; poll `instabox ls --json` for `suspending` and `stopping`. Re-evaluate once the state changes. CLI `wait` targets running only.
    - `error`: delete and treat as missing.
    - missing: step 2.
 2. Create: source is the newest ready `aoi-snap-<ORB_SNAPSHOT_ID>-*` if one exists, else the base snapshot for `ORB_IMAGE`. If the base snapshot is missing, fail with a message telling the operator to run `image sync` (an import takes minutes and would blow the 5-minute budget).
 
    ```
    instabox create --name <orb> --snapshot <source> --user user
-     --vcpus/--mem-mib from ORB_TYPE --auto-suspend 0
+     --vcpus/--mem-mib from ORB_TYPE --auto-suspend "${AOI_AUTO_SUSPEND:-0}"
      --meta managed-by=amp-orb-instabox --meta orb-id=<ORB_ID>
      --no-vault --secrets none --ready-timeout 4m --json
    ```
@@ -83,7 +83,7 @@ A snapshot ID gets a new timestamped name on every save because instabox snapsho
 ### pause
 
 1. Look up the sandbox. Missing: exit 0.
-2. If `ORB_SNAPSHOT_ID` is set: `instabox snapshot save <orb> --name aoi-snap-<id>-<ts>` (live, no stop), wait for `ready` with a deadline of 8 minutes, then delete older snapshots with the same prefix.
+2. If `ORB_SNAPSHOT_ID` is set: `instabox snapshot save <orb> --name aoi-snap-<id>-<ts>` (live, no stop), poll `snapshot ls --json` for `ready` with a deadline of 8 minutes, then delete older snapshots with the same prefix.
 3. If the box is `running`: `instabox suspend`. If already `suspended` or `stopped`: nothing.
 
 Optional, with `AMP_API_KEY` and `ARCHIVED_ACTION=stop`: call `GET /api/v2/threads/T-<id>/metadata`; for an archived thread, `instabox stop` instead of suspend. That drops the saved memory of a thread nobody is expected to reopen soon; disk is kept, so a later spawn still works (and runs `.agents/resume`).
@@ -113,15 +113,15 @@ Unset `ORB_TYPE` uses `default`; an unknown type fails spawn with the list of kn
 
 ## Supporting commands
 
-- `image sync [--image REF]`: for the default `us-central1-docker.pkg.dev/amp-prod-0/amp-orb/amp-orb:latest` (and any configured custom image), run `instabox snapshot import REF --name aoi-img-<hash>-<digest12> --no-entrypoint`, then point the stable name `aoi-img-<hash>` at it (save under the stable name only after the new one verifies; delete the previous one). Run at provider start and daily.
-- `prune`: delete `aoi-snap-*` snapshots whose `ORB_SNAPSHOT_ID` no longer appears in `amp projects snapshots list` for the configured projects, and `managed-by=amp-orb-instabox` sandboxes in `error` state.
-- `doctor`: check the API key scopes, plan sizes against `types.json`, base snapshot presence, and that a test box from the base snapshot has `user`, passwordless sudo, Git ≥ 2.34, `/usr/local/bin/amp`, Node, tmux.
+- `image sync [--image REF]`: for the default `us-central1-docker.pkg.dev/amp-prod-0/amp-orb/amp-orb:latest` (and any configured custom image), resolve the Linux/amd64 digest with `crane digest` and import the pinned reference as `aoi-img-<hash>-<digest12>` with `--no-entrypoint`. The CLI has no snapshot alias or rename. Spawn selects the newest ready snapshot in that image family. After a successful verified import, remove previous ready snapshots. A ready legacy snapshot with the unsuffixed name is also eligible. Run at provider start and daily.
+- `prune`: delete `aoi-snap-*` snapshots whose `ORB_SNAPSHOT_ID` no longer appears in `amp projects snapshots list` for projects in the comma-separated `AOI_PROJECTS`, and `managed-by=amp-orb-instabox` sandboxes in `error` state.
+- `doctor`: check the API key scopes when signed-in `keys ls` exposes the key inventory, plan sizes against `types.json`, base snapshot presence, and that a test box from the base snapshot has `user`, passwordless sudo, Git ≥ 2.34, `/usr/local/bin/amp`, Node, tmux. Use `doctor --check-only` to skip the temporary test sandbox.
 
 ## Failure handling
 
 - Exit non-zero with a one-line reason on stderr; Amp records it and retries.
 - Every instabox call has an explicit timeout derived from the remaining operation budget (spawn 5 min, snapshot pause 10 min, minus 20 s margin).
-- `create` uses `--idempotency-key <ORB_ID>-<source snapshot>` so a retried spawn after a timeout reuses the first create instead of making a second box; a name conflict re-runs the lookup.
+- `create` uses `--idempotency-key <ORB_ID>-<source snapshot>` so a retried spawn after a timeout reuses the first create instead of making a second box. Error recovery adds the failed sandbox ID hash to distinguish the replacement request. A name conflict re-runs the ownership-checked lookup.
 - `exit 75` (`no_capacity`) from instabox is passed through as a clear "instabox has no capacity" error.
 
 ## Deployment
@@ -136,7 +136,10 @@ Unset `ORB_TYPE` uses `default`; an unknown type fails spawn with the list of kn
 2. **Bootstrap after resume.** With memory restored, the previous `amp orb bootstrap` is still running with an expired token. Confirm a second bootstrap takes over cleanly; if not, spawn kills the old one first (`pkill -u user -f 'amp orb bootstrap'`).
 3. **Pause budget.** Measure live `snapshot save` time for a box with a typical repo and `node_modules`; it must stay under 8 minutes.
 4. **Image import.** Confirm `snapshot import` keeps `/usr/local/bin/amp`, `/opt/amp-wayland`, and the glibc loader, and that the Desktop and Terminal features work from the imported snapshot.
-5. **Idle detection.** If `--auto-suspend 0` is not allowed on the operator's plan (free plan is fixed at 30 m), document that orbs on the free plan may pause themselves and that the next spawn resumes them.
+5. **Idle detection.** The free plan requires `AOI_AUTO_SUSPEND=30m`. A free orb can suspend itself while idle. A subsequent spawn resumes it.
+6. **CLI responses and errors.** Read-only Instabox 0.8.496 responses confirmed machine `state`, snapshot `status` / `createdAt` / `defaultSpec` / optional `sizeLocked`, workspace `{orgs}` / `allowedSpecs`, and usage `org.tier`. Snapshot creation is assumed to appear as `pending` or `creating` before `ready`; name-conflict recognition uses the error code/message returned by the CLI. Confirm these write-path responses, snapshot save support on paused boxes, and whether the import reports the pinned manifest digest.
+7. **Amp inventory.** The Amp CLI confirms `projects snapshots list --json <project>`. Confirm the assumed array of objects with a `snapshotId` property against a populated project before scheduling prune. An unexpected shape aborts before deletion.
+8. **Key scopes.** `keys ls --json` exposes the scope set and an eight-character prefix with a signed-in operator account. Doctor assumes the key prefix is the first eight characters after `ibk_`; confirm matching with a scoped key. A key-only deployment may need dashboard verification.
 
 ## Phases
 

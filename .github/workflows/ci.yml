@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '20'
+          package-manager-cache: false
+      - name: Smoke-test the executable on Node 20
+        run: |
+          test -x dist/amp-orb-instabox.mjs
+          set +e
+          output=$(env -u ORB_OPERATION ./dist/amp-orb-instabox.mjs 2>&1)
+          status=$?
+          set -e
+          test "$status" -eq 1
+          test "$output" = "ORB_OPERATION is required"

@@ -1,0 +1,33 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: amp-orb-instabox
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: amp-orb-instabox
+  template:
+    metadata:
+      labels:
+        app: amp-orb-instabox
+    spec:
+      automountServiceAccountToken: false
+      initContainers:
+        - name: image-sync
+          image: registry.example.com/amp-orb-instabox:0.1.0
+          command: ["/app/dispatch.mjs", "image", "sync"]
+          env:
+            - name: INSTABOX_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: amp-orb-instabox
+                  key: INSTABOX_API_KEY
+      containers:
+        - name: provider
+          image: registry.example.com/amp-orb-instabox:0.1.0
+          envFrom:
+            - secretRef:
+                name: amp-orb-instabox
