@@ -34,10 +34,36 @@ export function readyNewest(snapshots: Snapshot[]): Snapshot | undefined {
   )[0];
 }
 
+// Image mode: <base>-<digest12>. Template mode: <base>-<digest12>-t-<template>.
+export function baseSnapshotName(ref: string, digest: string, template?: string): string {
+  return baseName(ref) + "-" + digest.slice(7, 19) + (template ? "-t-" + template : "");
+}
+
 export function baseSnapshots(snapshots: Snapshot[], ref: string): Snapshot[] {
   const name = baseName(ref);
   return snapshots.filter(snapshot => snapshot.name === name ||
-    (snapshot.name.startsWith(name + "-") && /^[a-f0-9]{12}$/.test(snapshot.name.slice(name.length + 1))));
+    (snapshot.name.startsWith(name + "-") && /^[a-f0-9]{12}(-t-[a-z0-9-]+)?$/.test(snapshot.name.slice(name.length + 1))));
+}
+
+export const ampDomains = ["ampcode.com", "static.ampcode.com", "tunnel.ampcode.com", "storage.googleapis.com"];
+
+function list(value?: string): string[] {
+  return (value ?? "").split(",").map(item => item.trim()).filter(Boolean);
+}
+
+// Secrets and network policy for orb sandboxes (not builders).
+export function orbPolicy(env: NodeJS.ProcessEnv): string[] {
+  return [
+    "--secrets", env.AOI_SECRETS || "none",
+    ...list(env.AOI_ALLOW_DOMAINS).flatMap(domain => ["--allow-domain", domain]),
+  ];
+}
+
+export function missingAmpDomains(env: NodeJS.ProcessEnv): string[] {
+  const allowed = list(env.AOI_ALLOW_DOMAINS);
+  if (!allowed.length) return [];
+  return ampDomains.filter(domain => !allowed.some(rule =>
+    rule === domain || (rule.startsWith("*.") && domain.endsWith(rule.slice(1)))));
 }
 
 export function types(path?: string): Record<string, Size> {

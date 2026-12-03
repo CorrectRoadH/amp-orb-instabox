@@ -41,7 +41,7 @@ amp orb provider ──(env: ORB_*)──▶ amp-orb-instabox dispatch ──▶
 | Amp value | instabox object |
 | --- | --- |
 | `ORB_ID` (`amp-<thread id>`) | Sandbox named `ORB_ID` lowercased, metadata `managed-by=amp-orb-instabox`, `orb-id=<ORB_ID>`. Names are 1–63 chars; `amp-` + a UUID fits. |
-| `ORB_IMAGE` | Base snapshots `aoi-img-<first 12 hex of sha256(image ref)>-<digest12>`, imported by `image sync` |
+| `ORB_IMAGE` | Base snapshots `aoi-img-<first 12 hex of sha256(image ref)>-<digest12>` (image mode) or `…-<digest12>-t-<template>` (template mode), built by `image sync`; spawn takes the newest ready one of either kind |
 | `ORB_SNAPSHOT_ID` | Snapshots `aoi-snap-<sanitized id>-<unix seconds>`; the newest `ready` one wins |
 
 Sanitizing maps any character outside `[A-Za-z0-9._-]` to `-` and appends 8 hex of the sha256 of the raw ID when anything was changed or the name would exceed 128 chars.
@@ -83,10 +83,10 @@ A snapshot ID gets a new timestamped name on every save because instabox snapsho
 ### pause
 
 1. Look up the sandbox. Missing: exit 0.
-2. If `ORB_SNAPSHOT_ID` is set: `instabox snapshot save <orb> --name aoi-snap-<id>-<ts>` (live, no stop), poll `snapshot ls --json` for `ready` with a deadline of 8 minutes, then delete older snapshots with the same prefix.
+2. If `ORB_SNAPSHOT_ID` is set: `instabox snapshot save <orb> --name aoi-snap-<id>-<ts>` (live, no stop), poll `snapshot ls --json` for `ready` with a deadline of 8 minutes, then delete older snapshots with the same prefix. instabox refuses to save a paused box (`409`), so a box that is already `suspended` (a retried pause, or an instabox idle pause) is resumed first, saved, then suspended again. A `stopped` box is saved as it is.
 3. If the box is `running`: `instabox suspend`. If already `suspended` or `stopped`: nothing.
 
-Optional, with `AMP_API_KEY` and `ARCHIVED_ACTION=stop`: call `GET /api/v2/threads/T-<id>/metadata`; for an archived thread, `instabox stop` instead of suspend. That drops the saved memory of a thread nobody is expected to reopen soon; disk is kept, so a later spawn still works (and runs `.agents/resume`).
+Optional, with `AMP_API_KEY` and `ARCHIVED_ACTION=stop`: call `GET /api/v2/threads/T-<id>/metadata`; for an archived thread, `instabox stop` instead of suspend (a box that is already `suspended` cannot be stopped directly: use `instabox stop --discard-memory`). That drops the saved memory of a thread nobody is expected to reopen soon; disk is kept, so a later spawn still works (and runs `.agents/resume`).
 
 ### delete
 
@@ -111,6 +111,40 @@ Project snapshots are not deleted here; they belong to the project, not the orb.
 
 Unset `ORB_TYPE` uses `default`; an unknown type fails spawn with the list of known types. Sizes must be in the plan (`instabox workspace ls --json` → `allowedSpecs`). A box created from a size-locked snapshot gets that snapshot's size; dispatch logs the mismatch and continues.
 
+## Base snapshots
+
+An orb that has no project snapshot starts from a base snapshot. There are two ways to build one; `image sync` picks per image:
+
+| Mode | Used for | How | Trade-off |
+| --- | --- | --- | --- |
+| `template` (default for Amp's default image) | `ORB_IMAGE` is Amp's default `amp-orb` image and the plan allows `AOI_BASE_TEMPLATE` (default `minimal`, Pro plan and up) | Create a builder box from the template with `--user user`, run `base/setup.sh` in it, `snapshot save --root-only`, delete the builder | Smaller root disk (8 GiB vs 16) and no desktop, VNC or Docker daemon running in every orb, so more of the box's memory is left for the agent |
+| `image` | A custom `ORB_IMAGE`, or a plan that cannot create from the template (the free plan) | `instabox snapshot import` of the pinned image, as before | Exactly Amp's image, but laid over the `agent-browser` builder's root |
+
+`base/setup.sh` (checked into the repo, run as root by the builder):
+
+Amp's image (checked 2026-12-03, digest `04de30ec…`) is Debian 13 trixie, 3.9 GB, 806 dpkg packages, with `/usr/local` (amp, node, bun, pnpm, gh, git, agent-browser, …), `/opt/amp-wayland`, `/opt/git`, `/nix`, a populated `/home/user`, `amp-*.slice` / `amp-headless*` systemd units and `sudoers.d` entries. `minimal` is also Debian 13, so the image can be replayed on it:
+
+1. `crane export` the pinned image to `/data` (the root disk is only 8 GiB). If the image's `os-release` differs from the template's, exit 3 and let `image sync` fall back to import.
+2. Add the image's third-party apt sources and keyrings (Docker's), then `apt-get install --no-install-recommends` every package installed in the image's `var/lib/dpkg/status` that apt knows, one by one if the bulk install fails; log the rest.
+3. Extract `usr/local`, `opt` and `nix` over the template; extract `etc` with `--skip-old-files`, so the image adds its units, sudoers and profile files while the template keeps its passwd, hosts, ssh and instabox config.
+4. Extract the image's `home/user` into `/data/home` (skip existing files), remap uid/gid 1000 to `user`'s if they differ, and bind `/data/home` onto `/home/user` with a `home-user.mount` unit.
+
+Template-mode snapshots are named `aoi-img-<hash>-<digest12>-t-<template>` and follow the same keep-newest rule as image-mode ones. The builder is named `aoi-build-<digest12>`, so a builder left by a crashed sync is found and deleted by the next one. Setup runs as an `exec --background` job (it can take longer than `exec`'s 10-minute cap) and `image sync` waits for it with `jobs wait`; the builder is stopped before `snapshot save` and deleted afterwards, also on failure. The snapshot is a full one (not `--root-only`) because the image's home (`.nix-profile`, `.config`, `.amp`, …) lives in `/data/home`. The builder runs at the `default` type's size so orbs of that size get instabox's fast start from a booted copy; other sizes boot from disk, a few seconds slower.
+
+## Other instabox features
+
+Used:
+
+- **Org Secrets**: `AOI_SECRETS` (default `none`) is passed to `create --secrets`, so orbs can get API keys as instabox placeholders instead of real values on disk.
+- **Network policy**: `AOI_ALLOW_DOMAINS` (unset by default) is passed as `--allow-domain`. The list must include Amp's domains (`ampcode.com`, `static.ampcode.com`, `tunnel.ampcode.com`, `storage.googleapis.com`) and the Git host; `doctor` warns when one is missing.
+- **Wake on use** is irrelevant: an orb only makes outbound connections, so nothing wakes it except Amp's `spawn`.
+
+Not used, and why:
+
+- **Fork** copies a running or stopped box. Amp has no "copy this orb" operation, and a new thread must start from the project snapshot Amp named, which a `create --snapshot` already does.
+- **Restore** rolls a box back to a snapshot in place. Amp never asks an existing orb to go back to a snapshot; a project snapshot is only used for new orbs.
+- **Ports and custom domains**: Amp reaches portals, Terminal and Desktop through `tunnel.ampcode.com`.
+
 ## Supporting commands
 
 - `image sync [--image REF]`: for the default `us-central1-docker.pkg.dev/amp-prod-0/amp-orb/amp-orb:latest` (and any configured custom image), resolve the Linux/amd64 digest with `crane digest` and import the pinned reference as `aoi-img-<hash>-<digest12>` with `--no-entrypoint`. The CLI has no snapshot alias or rename. Spawn selects the newest ready snapshot in that image family. After a successful verified import, remove previous ready snapshots. A ready legacy snapshot with the unsuffixed name is also eligible. Run at provider start and daily.
@@ -128,7 +162,7 @@ Unset `ORB_TYPE` uses `default`; an unknown type fails spawn with the list of kn
 
 - `Dockerfile`: Node + `amp` CLI + `instabox` CLI, entrypoint `amp orb provider /app/dispatch.mjs`.
 - Examples for systemd and a Kubernetes Deployment (1 replica; Amp allows one provider per token unless `--allow-multiple`).
-- Env: `AMP_ORB_PROVIDER_TOKEN`, `INSTABOX_API_KEY`, optional `AOI_TYPES`, `AMP_API_KEY`, `ARCHIVED_ACTION`, `AOI_AUTO_SUSPEND` (default `0`).
+- Env: `AMP_ORB_PROVIDER_TOKEN`, `INSTABOX_API_KEY`, optional `AOI_TYPES`, `AMP_API_KEY`, `ARCHIVED_ACTION`, `AOI_AUTO_SUSPEND` (default `0`), `AOI_BASE_TEMPLATE` (default `minimal`; `none` forces image mode), `AOI_SECRETS` (default `none`), `AOI_ALLOW_DOMAINS`.
 
 ## Open questions (Phase 0 spike, before writing the dispatch)
 

@@ -42,7 +42,7 @@ let env: NodeJS.ProcessEnv;
 beforeAll(async () => {
   buildFolder = await mkdtemp(join(tmpdir(), "aoi-build-"));
   executable = join(buildFolder, "dispatch.mjs");
-  await build({ entryPoints: ["src/cli.ts"], bundle: true, platform: "node", target: "node20", format: "esm", outfile: executable });
+  await build({ entryPoints: ["src/cli.ts"], bundle: true, platform: "node", target: "node20", format: "esm", loader: { ".sh": "text" }, outfile: executable });
   await chmod(executable, 0o755);
 });
 afterAll(async () => { await rm(buildFolder, { recursive: true, force: true }); });
@@ -90,6 +90,19 @@ describe("spawn", () => {
     expect(calls[2][calls[2].indexOf("--auto-suspend") + 1]).toBe("0");
     expect(calls[5]).toEqual(expect.arrayContaining(["ORB_TOKEN=test-token", "AMP_URL=https://amp.example"]));
     expect(calls[5].at(-1)).toContain("exec /usr/local/bin/amp orb bootstrap");
+  });
+
+  it("passes Secrets and network policy to the orb sandbox", async () => {
+    const calls = await run([list(), snapshots(base), { starts: ["create"] }, list("running"), ...prepare],
+      { AOI_SECRETS: "OPENAI,GH", AOI_ALLOW_DOMAINS: "ampcode.com, *.ampcode.com ,github.com" });
+    expect(calls[2]).toEqual(expect.arrayContaining(["--secrets", "OPENAI,GH"]));
+    expect(calls[2].filter((_, i) => calls[2][i - 1] === "--allow-domain")).toEqual(["ampcode.com", "*.ampcode.com", "github.com"]);
+  });
+
+  it("starts from a template-built base snapshot", async () => {
+    const built = snapshot("sn_tpl", baseName(image) + "-cccccccccccc-t-minimal", "ready", "2026-02-01T00:00:00Z");
+    const calls = await run([list(), snapshots(base, built), { starts: ["create"] }, list("running"), ...prepare]);
+    expect(calls[2]).toContain("sn_tpl");
   });
 
   it("returns an actionable error when the base snapshot is missing", async () => {
@@ -181,6 +194,20 @@ describe("pause and delete", () => {
     expect(calls[2]).toContain("--no-wait");
   });
 
+  it("resumes a suspended sandbox to save its snapshot, then suspends it again", async () => {
+    const id = "group/branch";
+    const prefix = snapshotPrefix(id);
+    const name = prefix + Math.floor(Date.now() / 1000);
+    const clock = join(folder, "clock.cjs");
+    await writeFile(clock, "Date.now = () => " + name.slice(prefix.length) + "000;\n");
+    const recent = snapshot("sn_new", name, "ready", new Date().toISOString());
+    await run([
+      list("suspended"), { starts: ["resume", "m_orb"] }, snapshots(),
+      { starts: ["snapshot", "save", "m_orb", "--name", name] }, snapshots(recent),
+      { starts: ["suspend", "m_orb"] },
+    ], { ORB_OPERATION: "pause", ORB_SNAPSHOT_ID: id, NODE_OPTIONS: "--require=" + clock });
+  });
+
   it.each(["pause", "delete"])("makes %s of a missing sandbox a no-op", async op => {
     await run([list()], { ORB_OPERATION: op, ORB_SNAPSHOT_ID: "project" });
   });
@@ -225,18 +252,99 @@ describe("maintenance", () => {
       { starts: ["snapshot", "import", image + "@" + digest, "--name", name], output: { digest, verified: true } },
       snapshots(base, snapshot("sn_new", name)),
       { starts: ["snapshot", "rm", "--yes", "sn_base"] },
-    ], {}, ["image", "sync", "--image", image]);
+    ], { AOI_BASE_TEMPLATE: "none" }, ["image", "sync", "--image", image]);
     await run([snapshots(snapshot("sn_new", name)), snapshots(snapshot("sn_new", name))],
-      {}, ["image", "sync", "--image", image]);
+      { AOI_BASE_TEMPLATE: "none" }, ["image", "sync", "--image", image]);
   });
 
   it("keeps the old image when import verification fails", async () => {
     const digest = "sha256:" + "a".repeat(64);
     await fakeOutput("crane", digest + "\n");
     await script([snapshots(base), { starts: ["snapshot", "import"], output: { digest, verified: false } }]);
-    await expect(exec(executable, ["image", "sync", "--image", image], { env }))
+    await expect(exec(executable, ["image", "sync", "--image", image], { env: { ...env, AOI_BASE_TEMPLATE: "none" } }))
       .rejects.toMatchObject({ stderr: expect.stringContaining("verified") });
     expect((await readFile(join(folder, "calls.jsonl"), "utf8")).trim().split("\n")).toHaveLength(2);
+  });
+
+  const digest = "sha256:" + "b".repeat(64);
+  const templateName = baseName(image) + "-bbbbbbbbbbbb-t-minimal";
+  const importName = baseName(image) + "-bbbbbbbbbbbb";
+  const buildName = "aoi-build-bbbbbbbbbbbb";
+  function builder(state = "running") {
+    return { starts: ["ls"], output: [{ id: "m_build", name: buildName, state, metadata: { "build-run": buildName } }] };
+  }
+  async function templateRun(steps: Step[]) {
+    await fakeOutput("crane", digest + "\n");
+    return run(steps, {}, ["image", "sync", "--image", image]);
+  }
+  async function templateFail(steps: Step[]) {
+    await fakeOutput("crane", digest + "\n");
+    await script(steps);
+    return exec(executable, ["image", "sync", "--image", image], { env });
+  }
+
+  it("builds the base on the minimal template and removes the builder", async () => {
+    const calls = await templateRun([
+      snapshots(base),
+      list(),
+      { starts: ["create", "--name", buildName, "--template", "minimal", "--user", "user"] },
+      builder(),
+      { starts: ["exec", "m_build"] },
+      { starts: ["exec", "m_build", "--background", "--env", "AOI_IMAGE=" + image + "@" + digest], output: { jobId: "j1" } },
+      { starts: ["jobs", "wait", "m_build", "j1"] },
+      { starts: ["stop", "m_build"] },
+      { starts: ["snapshot", "save", "m_build", "--name", templateName] },
+      builder("stopped"),
+      { starts: ["rm", "--yes", "m_build"] },
+      snapshots(base, snapshot("sn_tpl", templateName)),
+      { starts: ["snapshot", "rm", "--yes", "sn_base"] },
+    ]);
+    expect(calls[2]).toEqual(expect.arrayContaining(["--secrets", "none", "--no-vault"]));
+    expect(calls[4].at(-1)).toMatch(/^echo [A-Za-z0-9+\/=]+ \| base64 -d > \/tmp\/aoi-base.sh$/);
+  });
+
+  it("falls back to snapshot import when the plan cannot use the template", async () => {
+    await templateRun([
+      snapshots(),
+      builder("error"),
+      { starts: ["rm", "--yes", "m_build"] },
+      { starts: ["create", "--name", buildName], exit: 1, output: { error: { code: "template_not_allowed" } } },
+      { starts: ["snapshot", "import", image + "@" + digest, "--name", importName], output: { digest, verified: true } },
+      snapshots(snapshot("sn_new", importName)),
+    ]);
+  });
+
+  it("falls back to snapshot import when setup reports a different distribution", async () => {
+    await templateRun([
+      snapshots(),
+      list(),
+      { starts: ["create", "--name", buildName] },
+      builder(),
+      { starts: ["exec", "m_build"] },
+      { starts: ["exec", "m_build", "--background"], output: { jobId: "j1" } },
+      { starts: ["jobs", "wait", "m_build", "j1"], exit: 3 },
+      { starts: ["jobs", "logs", "m_build", "j1"] },
+      builder(),
+      { starts: ["rm", "--yes", "m_build"] },
+      { starts: ["snapshot", "import", image + "@" + digest, "--name", importName], output: { digest, verified: true } },
+      snapshots(snapshot("sn_new", importName)),
+    ]);
+  });
+
+  it("fails and still removes the builder when setup fails", async () => {
+    await expect(templateFail([
+      snapshots(base),
+      list(),
+      { starts: ["create", "--name", buildName] },
+      builder(),
+      { starts: ["exec", "m_build"] },
+      { starts: ["exec", "m_build", "--background"], output: { jobId: "j1" } },
+      { starts: ["jobs", "wait", "m_build", "j1"], exit: 1 },
+      { starts: ["jobs", "logs", "m_build", "j1"] },
+      builder(),
+      { starts: ["rm", "--yes", "m_build"] },
+    ])).rejects.toMatchObject({ stderr: expect.stringContaining("Base setup failed") });
+    expect((await readFile(join(folder, "calls.jsonl"), "utf8")).trim().split("\n").at(-1)).toContain("rm");
   });
 
   it("preserves referenced project snapshots and removes owned failed sandboxes", async () => {

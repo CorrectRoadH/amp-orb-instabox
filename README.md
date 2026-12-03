@@ -36,6 +36,9 @@ The provider invokes the executable without arguments. Amp supplies `ORB_OPERATI
 | --- | --- |
 | `AOI_TYPES` | Path to a JSON size map. The built-in map is [types.json](types.json). Keep only sizes allowed by your plan, including a `default` entry. |
 | `AOI_AUTO_SUSPEND` | Instabox idle timeout. Defaults to `0` so Amp controls pauses. The Free plan requires `30m` and may suspend idle orbs between Amp-issued jobs. |
+| `AOI_BASE_TEMPLATE` | Template `image sync` rebuilds Amp's image on. Defaults to `minimal` (Pro plan and up): no desktop, VNC or Docker daemon from the builder, 8 GiB root. `none`, the free plan, or an image whose distribution differs from the template's falls back to `instabox snapshot import`. |
+| `AOI_SECRETS` | instabox org Secrets to select on each orb (`all`, `none`, or `NAME,NAME`). Defaults to `none`. |
+| `AOI_ALLOW_DOMAINS` | Comma-separated outbound allow list for orbs (instabox network policy). Unset: no restriction. Must include Amp's domains and your Git host; `doctor` checks Amp's. |
 | `AOI_PROJECTS` | Comma-separated list of every Amp project whose snapshots may exist in this Instabox workspace. Used by `prune`. |
 | `AMP_API_KEY` | Amp credentials for the project snapshot inventory when running `prune` in an unattended environment. |
 

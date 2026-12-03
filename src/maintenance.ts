@@ -1,28 +1,94 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { baseName, baseSnapshots, defaultImage, owner, projectStem, readyNewest, snapshotPrefix, types } from "./config.js";
+import setupScript from "../base/setup.sh";
+import { baseSnapshotName, baseSnapshots, defaultImage, missingAmpDomains, orbPolicy, owner, projectStem, readyNewest, snapshotPrefix, types } from "./config.js";
 import { command, CommandError, Deadline, Instabox, sizeSchema } from "./instabox.js";
 
 function log(message: string): void {
   process.stdout.write(message + "\n");
 }
 
-export async function syncImage(ref: string): Promise<void> {
-  const deadline = new Deadline(45 * 60_000);
+type Built = "built" | "unavailable";
+
+// Template mode: replay the image on a lean template (see base/setup.sh).
+async function buildFromTemplate(instabox: Instabox, env: NodeJS.ProcessEnv, pinned: string, name: string, template: string): Promise<Built> {
+  // Named by digest: a builder left by a crashed run is found and replaced.
+  const builder = "aoi-build-" + pinned.split("@sha256:")[1].slice(0, 12);
+  const size = types(env.AOI_TYPES).default;
+  const stale = (await instabox.boxes()).find(candidate => candidate.name === builder && candidate.metadata?.["build-run"] === builder);
+  if (stale) {
+    log("Removing stale builder " + builder);
+    await instabox.removeBox(stale.id);
+  }
+  log("Building " + name + " on template " + template + " in " + builder);
+  try {
+    await instabox.call([
+      "create", "--name", builder, "--template", template, "--user", "user",
+      "--vcpus", String(size.vcpus), "--mem-mib", String(size.memMiB),
+      "--auto-suspend", env.AOI_AUTO_SUSPEND || "0", "--meta", "managed-by=" + owner, "--meta", "build-run=" + builder,
+      "--no-vault", "--secrets", "none", "--ready-timeout", "5m",
+    ], "create builder");
+  } catch (error) {
+    if (error instanceof CommandError && /template_not_allowed|spec_not_allowed/.test(error.diagnostic)) {
+      log("Template " + template + " is not available on this plan");
+      return "unavailable";
+    }
+    throw error;
+  }
+  try {
+    const box = (await instabox.boxes()).find(candidate => candidate.name === builder && candidate.metadata?.["build-run"] === builder);
+    if (!box) throw new Error("Could not find builder sandbox " + builder);
+    const encoded = Buffer.from(setupScript).toString("base64");
+    await instabox.exec(box.id, "echo " + encoded + " | base64 -d > /tmp/aoi-base.sh");
+    const job = z.object({ jobId: z.string().min(1) }).parse(await instabox.call([
+      "exec", box.id, "--background", "--env", "AOI_IMAGE=" + pinned, "--",
+      "sudo -n --preserve-env=AOI_IMAGE bash /tmp/aoi-base.sh",
+    ], "start base setup"));
+    try {
+      await instabox.call(["jobs", "wait", box.id, job.jobId], "base setup");
+    } catch (error) {
+      if (!(error instanceof CommandError)) throw error;
+      const logs = await command("instabox", ["jobs", "logs", box.id, job.jobId], "base setup logs", instabox.deadline.remaining(60_000), "text").catch(() => "");
+      process.stdout.write(String(logs).split("\n").slice(-40).join("\n") + "\n");
+      if (error.exitCode === 3) return "unavailable";
+      throw new Error("Base setup failed with exit " + error.exitCode);
+    }
+    log("Stopping " + builder + " and saving " + name);
+    await instabox.call(["stop", box.id], "stop builder");
+    await instabox.call(["snapshot", "save", box.id, "--name", name, "--description", "amp-orb-instabox base from " + pinned + " on " + template], "snapshot save");
+    return "built";
+  } finally {
+    const box = (await instabox.boxes()).find(candidate => candidate.name === builder && candidate.metadata?.["build-run"] === builder);
+    if (box) await instabox.removeBox(box.id);
+  }
+}
+
+export async function syncImage(ref: string, env: NodeJS.ProcessEnv): Promise<void> {
+  const deadline = new Deadline(60 * 60_000);
   const instabox = new Instabox(deadline);
   const digest = z.string().regex(/^sha256:[a-f0-9]{64}$/).parse(
     await command("crane", ["digest", "--platform", "linux/amd64", "--", ref], "resolve OCI image digest", deadline.remaining(60_000), "text"),
   );
-  const name = baseName(ref) + "-" + digest.slice(7, 19);
+  // Pin to the manifest just resolved, even if its tag moves.
+  const pinned = ref.split("@")[0] + "@" + digest;
+  const template = env.AOI_BASE_TEMPLATE ?? "minimal";
   const existing = baseSnapshots(await instabox.snapshots(), ref);
-  if (!existing.some(snapshot => snapshot.name === name && snapshot.status === "ready")) {
-    // Pin the import to the manifest just resolved, even if its tag moves.
-    const pinned = ref.split("@")[0] + "@" + digest;
-    log("Importing " + name);
-    const result = z.object({ verified: z.literal(true), digest: z.literal(digest) }).parse(
-      await instabox.call(["snapshot", "import", pinned, "--name", name, "--no-entrypoint", "--platform", "linux/amd64"], "snapshot import"),
-    );
-    log("Verified " + result.digest);
+  const isReady = (candidate: string) => existing.some(snapshot => snapshot.name === candidate && snapshot.status === "ready");
+
+  let name = template === "none" ? undefined : baseSnapshotName(ref, digest, template);
+  if (name && !isReady(name) && await buildFromTemplate(instabox, env, pinned, name, template) === "unavailable") {
+    log("Falling back to snapshot import");
+    name = undefined;
+  }
+  if (!name) {
+    name = baseSnapshotName(ref, digest);
+    if (!isReady(name)) {
+      log("Importing " + name);
+      const result = z.object({ verified: z.literal(true), digest: z.literal(digest) }).parse(
+        await instabox.call(["snapshot", "import", pinned, "--name", name, "--no-entrypoint", "--platform", "linux/amd64"], "snapshot import"),
+      );
+      log("Verified " + result.digest);
+    }
   }
 
   const ready = baseSnapshots(await instabox.snapshots(), ref);
@@ -132,6 +198,7 @@ export async function doctor(env: NodeJS.ProcessEnv, checkOnly: boolean): Promis
       problems.push("ORB_TYPE " + name + " is unavailable on the current plan");
     }
   }
+  for (const domain of missingAmpDomains(env)) problems.push("AOI_ALLOW_DOMAINS lacks " + domain + ", which orbs need");
   const ref = env.ORB_IMAGE || defaultImage;
   const source = readyNewest(baseSnapshots(await instabox.snapshots(), ref));
   if (!source) problems.push("No ready base snapshot. Run amp-orb-instabox image sync");
@@ -147,7 +214,7 @@ export async function doctor(env: NodeJS.ProcessEnv, checkOnly: boolean): Promis
   try {
     await probe.call([
       "create", "--name", name, "--snapshot", source.id, "--user", "user",
-      "--meta", marker, "--no-vault", "--secrets", "none", "--auto-suspend", env.AOI_AUTO_SUSPEND || "0",
+      "--meta", marker, "--no-vault", ...orbPolicy(env), "--auto-suspend", env.AOI_AUTO_SUSPEND || "0",
       "--ready-timeout", "3m",
     ], "create doctor sandbox");
     const box = (await probe.boxes()).find(candidate => candidate.name === name && candidate.metadata?.["doctor-run"] === name);

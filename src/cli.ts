@@ -8,8 +8,8 @@ import { doctor, prune, syncImage } from "./maintenance.js";
 async function main(args: string[], env: NodeJS.ProcessEnv): Promise<void> {
   if (!args.length || (args.length === 1 && args[0] === "dispatch")) return dispatch(env);
   if (args[0] === "image" && args[1] === "sync") {
-    if (args.length === 2) return syncImage(defaultImage);
-    if (args.length === 4 && args[2] === "--image" && args[3]) return syncImage(args[3]);
+    if (args.length === 2) return syncImage(defaultImage, env);
+    if (args.length === 4 && args[2] === "--image" && args[3]) return syncImage(args[3], env);
   }
   if (args.length === 1 && args[0] === "prune") {
     return prune((env.AOI_PROJECTS ?? "").split(",").map(project => project.trim()).filter(Boolean));

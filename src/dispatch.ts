@@ -1,4 +1,4 @@
-import { baseSnapshots, hash, owner, projectStem, readyNewest, snapshotPrefix, types } from "./config.js";
+import { baseSnapshots, hash, orbPolicy, owner, projectStem, readyNewest, snapshotPrefix, types } from "./config.js";
 import { CommandError, Deadline, Instabox, type Box, type Size } from "./instabox.js";
 
 const starting = new Set(["creating", "starting", "resuming"]);
@@ -62,7 +62,7 @@ async function create(instabox: Instabox, env: NodeJS.ProcessEnv, name: string, 
     await instabox.call([
       "create", "--name", name, "--snapshot", source.id, "--user", "user", ...sizeFlags,
       "--auto-suspend", env.AOI_AUTO_SUSPEND || "0", "--meta", "managed-by=" + owner,
-      "--meta", "orb-id=" + orbId, "--no-vault", "--secrets", "none",
+      "--meta", "orb-id=" + orbId, "--no-vault", ...orbPolicy(env),
       "--ready-timeout", readyTimeout + "s", "--idempotency-key", key,
     ], "create");
   } catch (error) {
@@ -168,7 +168,15 @@ export async function dispatch(env: NodeJS.ProcessEnv): Promise<void> {
   if (!["running", "suspended", "stopped"].includes(box.state)) {
     throw new Error("Cannot pause sandbox in state: " + box.state);
   }
-  if (env.ORB_SNAPSHOT_ID) await save(instabox, box, env.ORB_SNAPSHOT_ID);
+  if (env.ORB_SNAPSHOT_ID) {
+    // instabox refuses to save a paused sandbox (409): wake it, save, pause again.
+    if (box.state === "suspended") {
+      log("Resuming " + name + " to save its snapshot");
+      await instabox.call(["resume", box.id, "--no-vault"], "resume");
+      box = { ...box, state: "running" };
+    }
+    await save(instabox, box, env.ORB_SNAPSHOT_ID);
+  }
   if (box.state === "running") {
     log("Suspending " + name);
     await instabox.call(["suspend", box.id], "suspend");

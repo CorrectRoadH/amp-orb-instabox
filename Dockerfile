@@ -4,6 +4,7 @@ COPY package.json package-lock.json ./
 RUN npm ci
 COPY src ./src
 COPY types.json ./
+COPY base ./base
 RUN npm run build
 
 FROM gcr.io/go-containerregistry/crane:v0.22.1 AS crane

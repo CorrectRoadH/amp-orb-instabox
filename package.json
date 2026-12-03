@@ -9,7 +9,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "build": "esbuild src/cli.ts --bundle --platform=node --target=node20 --format=esm --outfile=dist/amp-orb-instabox.mjs && node --input-type=module -e \"import { chmodSync } from 'node:fs'; chmodSync('dist/amp-orb-instabox.mjs', 0o755)\""
+    "build": "esbuild src/cli.ts --bundle --platform=node --target=node20 --format=esm --loader:.sh=text --outfile=dist/amp-orb-instabox.mjs && node --input-type=module -e \"import { chmodSync } from 'node:fs'; chmodSync('dist/amp-orb-instabox.mjs', 0o755)\""
   },
   "devDependencies": {
     "@types/node": "22.20.7",

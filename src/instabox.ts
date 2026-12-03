@@ -24,7 +24,7 @@ export class Deadline {
 }
 
 export class CommandError extends Error {
-  constructor(message: string, readonly exitCode: number, readonly conflict: boolean) {
+  constructor(message: string, readonly exitCode: number, readonly conflict: boolean, readonly diagnostic = "") {
     super(message);
   }
 }
@@ -47,6 +47,7 @@ export async function command(program: string, args: string[], label: string, ti
       label + (exitCode === 75 && program === "instabox" ? ": instabox has no capacity or reported a retryable server error" : " exited " + exitCode),
       exitCode,
       /\b(name_conflict|already_exists|name_taken)\b|already (exists|in use)|name is taken/i.test(diagnostic),
+      diagnostic,
     );
   }
   if (format === "text") return output.trim();
