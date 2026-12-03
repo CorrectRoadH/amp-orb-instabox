@@ -1,0 +1,147 @@
+# amp-orb-instabox design
+
+A dispatch program for [Amp self-hosted orbs](https://ampcode.com/docs/orbs/self-hosted) that runs each orb as an [instabox](https://instabox.sh) sandbox, with all three orb capabilities:
+
+| Capability | How instabox provides it |
+| --- | --- |
+| Memory (processes survive pause) | `pause` → `instabox suspend`; `spawn` on a suspended box → `instabox resume` |
+| Disk (files survive pause) | A suspended box keeps root disk and `/data`; a stopped box keeps its disks too |
+| Project snapshots | `pause` with `ORB_SNAPSHOT_ID` → live `instabox snapshot save`; `spawn` with a known `ORB_SNAPSHOT_ID` → `instabox create --snapshot` |
+
+## Goals and non-goals
+
+Goals:
+
+- One program, `amp-orb-instabox`, that `amp orb provider` runs for every job.
+- Every operation is idempotent and stays inside Amp's limits: 5 minutes, or 10 minutes for a `pause` that saves a snapshot.
+- No local state. The instabox account is the only state store: boxes are found by name and metadata, snapshots by name prefix.
+- `ORB_TYPE` maps to instabox sizes.
+
+Non-goals:
+
+- macOS or GPU orbs. Amp orbs are Linux; instabox macOS boxes cannot be suspended.
+- ARM64. instabox sandboxes are `linux/amd64`, so only the x64 Amp image is used.
+- Running the provider process itself. The repo ships a container image and service examples; where it runs is up to the operator.
+
+## Components
+
+```
+amp orb provider ──(env: ORB_*)──▶ amp-orb-instabox dispatch ──▶ instabox CLI (--json) ──▶ api.instabox.sh
+                                   amp-orb-instabox image sync    (cron / provider start)
+                                   amp-orb-instabox prune         (cron)
+                                   amp-orb-instabox doctor        (manual)
+```
+
+- Language: TypeScript on Node 20+, compiled to one ESM file. Node is already needed for the Amp CLI on the provider host.
+- instabox access: shell out to the `instabox` CLI with `--json`. The CLI covers everything needed (`--user`, `--meta`, `exec --background`, `snapshot import`, idempotency keys); the TypeScript SDK lacks image import and the Linux user option. All calls go through one `instabox.ts` module so a later move to the HTTP API touches one file.
+- Credentials: `INSTABOX_API_KEY` (scopes `machines:read machines:write machines:delete images:read images:write images:delete`), `AMP_ORB_PROVIDER_TOKEN` for the provider, optional `AMP_API_KEY` for the archived check below.
+
+## Naming
+
+| Amp value | instabox object |
+| --- | --- |
+| `ORB_ID` (`amp-<thread id>`) | Sandbox named `ORB_ID` lowercased, metadata `managed-by=amp-orb-instabox`, `orb-id=<ORB_ID>`. Names are 1–63 chars; `amp-` + a UUID fits. |
+| `ORB_IMAGE` | Base snapshot `aoi-img-<first 12 hex of sha256(image ref)>`, imported by `image sync` |
+| `ORB_SNAPSHOT_ID` | Snapshots `aoi-snap-<sanitized id>-<unix seconds>`; the newest `ready` one wins |
+
+Sanitizing maps any character outside `[A-Za-z0-9._-]` to `-` and appends 8 hex of the sha256 of the raw ID when anything was changed or the name would exceed 128 chars.
+
+A snapshot ID gets a new timestamped name on every save because instabox snapshot names are unique and cannot be overwritten in place. After a save becomes `ready`, older snapshots with the same prefix are deleted (keep 1). A crash between the two steps leaves an extra snapshot, never a missing one.
+
+## Operations
+
+### spawn
+
+1. Look up the sandbox by name.
+   - `running`: go to step 3.
+   - `suspended`: `instabox resume` (memory and processes come back).
+   - `stopped`: `instabox start`.
+   - transitional states (`creating`, `starting`, `resuming`, `suspending`, `stopping`): `instabox wait` until it settles, then re-evaluate.
+   - `error`: delete and treat as missing.
+   - missing: step 2.
+2. Create: source is the newest ready `aoi-snap-<ORB_SNAPSHOT_ID>-*` if one exists, else the base snapshot for `ORB_IMAGE`. If the base snapshot is missing, fail with a message telling the operator to run `image sync` (an import takes minutes and would blow the 5-minute budget).
+
+   ```
+   instabox create --name <orb> --snapshot <source> --user user
+     --vcpus/--mem-mib from ORB_TYPE --auto-suspend 0
+     --meta managed-by=amp-orb-instabox --meta orb-id=<ORB_ID>
+     --no-vault --secrets none --ready-timeout 4m --json
+   ```
+
+   `--auto-suspend 0` because Amp drives pause; an instabox idle pause would freeze a working agent that is waiting on a model. `--no-vault --secrets none` keeps the operator's personal credentials out of orbs; Amp supplies Git credentials itself.
+3. Prepare (as root via `sudo`, idempotent): `hostname localhost` (as Amp's Vercel example does) and make sure `/home/user` is the writable home Amp expects (see open question 1).
+4. Start bootstrap detached as `user`:
+
+   ```
+   instabox exec <orb> --background --env ORB_TOKEN=… [--env AMP_URL=…] --
+     'cd /home/user && HOME=/home/user exec amp orb bootstrap >>/home/user/.amp-bootstrap.log 2>&1'
+   ```
+
+   Every spawn starts bootstrap again, as Amp's E2B and exe.dev examples do; `ORB_TOKEN` is short-lived and new on each spawn.
+5. Print each step to stdout; Amp shows spawn output in the thread's setup log.
+
+### pause
+
+1. Look up the sandbox. Missing: exit 0.
+2. If `ORB_SNAPSHOT_ID` is set: `instabox snapshot save <orb> --name aoi-snap-<id>-<ts>` (live, no stop), wait for `ready` with a deadline of 8 minutes, then delete older snapshots with the same prefix.
+3. If the box is `running`: `instabox suspend`. If already `suspended` or `stopped`: nothing.
+
+Optional, with `AMP_API_KEY` and `ARCHIVED_ACTION=stop`: call `GET /api/v2/threads/T-<id>/metadata`; for an archived thread, `instabox stop` instead of suspend. That drops the saved memory of a thread nobody is expected to reopen soon; disk is kept, so a later spawn still works (and runs `.agents/resume`).
+
+### delete
+
+1. Look up the sandbox. Missing: exit 0.
+2. `instabox rm --yes <orb>` in any state.
+
+Project snapshots are not deleted here; they belong to the project, not the orb.
+
+## ORB_TYPE
+
+`types.json` (path from `AOI_TYPES`, defaults built in) maps Amp orb type names to instabox sizes:
+
+```json
+{
+  "default": { "vcpus": 4, "memMiB": 8192 },
+  "small":   { "vcpus": 2, "memMiB": 4096 },
+  "medium":  { "vcpus": 4, "memMiB": 8192 },
+  "large":   { "vcpus": 8, "memMiB": 16384 },
+  "xxlarge": { "vcpus": 16, "memMiB": 32768 }
+}
+```
+
+Unset `ORB_TYPE` uses `default`; an unknown type fails spawn with the list of known types. Sizes must be in the plan (`instabox workspace ls --json` → `allowedSpecs`). A box created from a size-locked snapshot gets that snapshot's size; dispatch logs the mismatch and continues.
+
+## Supporting commands
+
+- `image sync [--image REF]`: for the default `us-central1-docker.pkg.dev/amp-prod-0/amp-orb/amp-orb:latest` (and any configured custom image), run `instabox snapshot import REF --name aoi-img-<hash>-<digest12> --no-entrypoint`, then point the stable name `aoi-img-<hash>` at it (save under the stable name only after the new one verifies; delete the previous one). Run at provider start and daily.
+- `prune`: delete `aoi-snap-*` snapshots whose `ORB_SNAPSHOT_ID` no longer appears in `amp projects snapshots list` for the configured projects, and `managed-by=amp-orb-instabox` sandboxes in `error` state.
+- `doctor`: check the API key scopes, plan sizes against `types.json`, base snapshot presence, and that a test box from the base snapshot has `user`, passwordless sudo, Git ≥ 2.34, `/usr/local/bin/amp`, Node, tmux.
+
+## Failure handling
+
+- Exit non-zero with a one-line reason on stderr; Amp records it and retries.
+- Every instabox call has an explicit timeout derived from the remaining operation budget (spawn 5 min, snapshot pause 10 min, minus 20 s margin).
+- `create` uses `--idempotency-key <ORB_ID>-<source snapshot>` so a retried spawn after a timeout reuses the first create instead of making a second box; a name conflict re-runs the lookup.
+- `exit 75` (`no_capacity`) from instabox is passed through as a clear "instabox has no capacity" error.
+
+## Deployment
+
+- `Dockerfile`: Node + `amp` CLI + `instabox` CLI, entrypoint `amp orb provider /app/dispatch.mjs`.
+- Examples for systemd and a Kubernetes Deployment (1 replica; Amp allows one provider per token unless `--allow-multiple`).
+- Env: `AMP_ORB_PROVIDER_TOKEN`, `INSTABOX_API_KEY`, optional `AOI_TYPES`, `AMP_API_KEY`, `ARCHIVED_ACTION`, `AOI_AUTO_SUSPEND` (default `0`).
+
+## Open questions (Phase 0 spike, before writing the dispatch)
+
+1. **User and home.** instabox boxes run as their login user with `HOME=/data/home`. After `snapshot import` of the Amp image, does `--user user` give the image's `user` with passwordless sudo, and is `/home/user` the real home or must it be bound to `/data/home`? The answer decides step 3 of spawn and whether project snapshots must include `/data` (they do by default).
+2. **Bootstrap after resume.** With memory restored, the previous `amp orb bootstrap` is still running with an expired token. Confirm a second bootstrap takes over cleanly; if not, spawn kills the old one first (`pkill -u user -f 'amp orb bootstrap'`).
+3. **Pause budget.** Measure live `snapshot save` time for a box with a typical repo and `node_modules`; it must stay under 8 minutes.
+4. **Image import.** Confirm `snapshot import` keeps `/usr/local/bin/amp`, `/opt/amp-wayland`, and the glibc loader, and that the Desktop and Terminal features work from the imported snapshot.
+5. **Idle detection.** If `--auto-suspend 0` is not allowed on the operator's plan (free plan is fixed at 30 m), document that orbs on the free plan may pause themselves and that the next spawn resumes them.
+
+## Phases
+
+0. Spike the open questions by hand with the CLI; write results back here.
+1. `dispatch` for spawn, pause, delete with memory and disk; `image sync`; `types.json`.
+2. Project snapshots on pause/spawn; `prune`.
+3. `doctor`, Dockerfile, service examples, README, CI (typecheck, unit tests with a fake `instabox` on `PATH`).
+4. Optional: archived-thread stop, `setup-url` button pointing at the box's instabox page.
