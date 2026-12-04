@@ -383,3 +383,115 @@ describe("maintenance", () => {
     await run(steps, { ...config, AOI_AUTO_SUSPEND: "30m" }, ["doctor", "--check-only"]);
   });
 });
+
+describe("multi-account and per-key proxy", () => {
+  const orbName = orbId.toLowerCase();
+
+  async function runMulti(routes: Record<string, Step[]>, overrides: NodeJS.ProcessEnv = {}, args: string[] = []) {
+    const routesFile = join(folder, "routes.json");
+    await writeFile(routesFile, JSON.stringify(routes));
+    for (const key of Object.keys(routes)) {
+      await writeFile(join(folder, "calls.jsonl." + key), "");
+    }
+    const child = await exec(executable, args, { env: { ...env, FAKE_ROUTES: routesFile, ...overrides }, timeout: 10_000 });
+    const logs: Record<string, Array<{ args: string[]; apiKey?: string; httpsProxy?: string; httpProxy?: string; allProxy?: string }>> = {};
+    for (const key of Object.keys(routes)) {
+      const content = await readFile(join(folder, "calls.jsonl." + key), "utf8").catch(() => "");
+      logs[key] = content.trim() ? content.trim().split("\n").map(line => JSON.parse(line)) : [];
+      expect(logs[key]).toHaveLength(routes[key].length);
+    }
+    return { child, logs };
+  }
+
+  it("passes per-key proxy and autoSuspend from AOI_ACCOUNTS and fails over on free-plan limit", async () => {
+    const accountsFile = join(folder, "accounts.json");
+    await writeFile(accountsFile, JSON.stringify([
+      { name: "free-1", apiKey: "ibk_one", proxy: "http://user:secret@proxy1.test:8080", autoSuspend: "30m" },
+      { name: "free-2", apiKey: "ibk_two", proxy: "socks5://127.0.0.1:1081", autoSuspend: "30m" },
+    ]));
+    const { child, logs } = await runMulti({
+      ibk_one: [
+        list(),
+        snapshots(base),
+        { starts: ["create", "--name", orbName], exit: 1, output: { error: { code: "quota_exceeded", message: "Free plan allows at most 1 sandbox" } } },
+      ],
+      ibk_two: [
+        list(),
+        snapshots(base),
+        { starts: ["create", "--name", orbName, "--snapshot", "sn_base"] },
+        list("running"),
+        ...prepare,
+      ],
+    }, { AOI_ACCOUNTS: accountsFile });
+
+    expect(logs.ibk_one[0].httpsProxy).toBe("http://user:secret@proxy1.test:8080");
+    expect(logs.ibk_two[0].httpsProxy).toBe("socks5://127.0.0.1:1081");
+    expect(logs.ibk_two[0].allProxy).toBe("socks5://127.0.0.1:1081");
+    expect(logs.ibk_two[2].args).toEqual(expect.arrayContaining(["--auto-suspend", "30m"]));
+    expect(child.stdout).toContain("Account free-1 reached its limit");
+    expect(child.stdout).not.toContain("ibk_one");
+    expect(child.stdout).not.toContain("secret");
+  });
+
+  it("prefers an empty account over one already holding a sandbox when spawning without proxy", async () => {
+    const other = { id: "m_other", name: "amp-other", state: "running", metadata: { "managed-by": "amp-orb-instabox", "orb-id": "amp-other" } };
+    const { logs } = await runMulti({
+      ibk_busy: [{ starts: ["ls"], output: [other] }, snapshots(base)],
+      ibk_free: [
+        list(),
+        snapshots(base),
+        { starts: ["create", "--name", orbName, "--snapshot", "sn_base"] },
+        list("running"),
+        ...prepare,
+      ],
+    }, { INSTABOX_API_KEYS: "ibk_busy,ibk_free" });
+
+    expect(logs.ibk_busy).toHaveLength(2);
+    expect(logs.ibk_free[0].httpsProxy).toBeUndefined();
+    expect(logs.ibk_free[2].args).toEqual(expect.arrayContaining(["create", "--name", orbName]));
+  });
+
+  it("routes pause and delete to the account owning the sandbox", async () => {
+    await runMulti({
+      ibk_one: [list()],
+      ibk_two: [list("running"), { starts: ["suspend", "m_orb"] }],
+    }, { INSTABOX_API_KEYS: "ibk_one,ibk_two", ORB_OPERATION: "pause" });
+
+    await runMulti({
+      ibk_one: [list()],
+      ibk_two: [list("suspended"), { starts: ["rm", "--yes", "m_orb"] }],
+    }, { INSTABOX_API_KEYS: "ibk_one,ibk_two", ORB_OPERATION: "delete" });
+  });
+
+  it("surfaces the normal limit error when every account is full", async () => {
+    const routesFile = join(folder, "routes.json");
+    await writeFile(routesFile, JSON.stringify({
+      ibk_one: [list(), snapshots(base), { starts: ["create"], exit: 75 }],
+      ibk_two: [list(), snapshots(base), { starts: ["create"], exit: 75 }],
+    }));
+    await expect(exec(executable, [], { env: { ...env, FAKE_ROUTES: routesFile, INSTABOX_API_KEYS: "ibk_one,ibk_two" } }))
+      .rejects.toMatchObject({ code: 75, stderr: expect.stringContaining("no capacity") });
+  });
+
+  it("syncs base image across all accounts using inline AOI_ACCOUNTS JSON", async () => {
+    const digest = "sha256:" + "c".repeat(64);
+    const name = baseName(image) + "-cccccccccccc";
+    await fakeOutput("crane", digest + "\n");
+    const inline = JSON.stringify([
+      { name: "acc-1", apiKey: "ibk_one", proxy: "http://proxy1.test:8080" },
+      { name: "acc-2", apiKey: "ibk_two", proxy: "http://proxy2.test:8080" },
+    ]);
+    await runMulti({
+      ibk_one: [
+        snapshots(),
+        { starts: ["snapshot", "import", image + "@" + digest, "--name", name], output: { verified: true } },
+        snapshots(snapshot("sn_1", name)),
+      ],
+      ibk_two: [
+        snapshots(),
+        { starts: ["snapshot", "import", image + "@" + digest, "--name", name], output: { verified: true } },
+        snapshots(snapshot("sn_2", name)),
+      ],
+    }, { AOI_ACCOUNTS: inline, AOI_BASE_TEMPLATE: "none" }, ["image", "sync", "--image", image]);
+  });
+});

@@ -2,6 +2,7 @@ import { z } from "zod";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { setTimeout } from "node:timers/promises";
+import { accountEnv, type Account } from "./config.js";
 
 const execute = promisify(execFile);
 
@@ -24,18 +25,34 @@ export class Deadline {
 }
 
 export class CommandError extends Error {
-  constructor(message: string, readonly exitCode: number, readonly conflict: boolean, readonly diagnostic = "") {
+  constructor(
+    message: string,
+    readonly exitCode: number,
+    readonly conflict: boolean,
+    readonly diagnostic = "",
+    readonly limited = false,
+  ) {
     super(message);
   }
 }
 
-export async function command(program: string, args: string[], label: string, timeout: number, format: "json" | "text" = "json"): Promise<unknown> {
+const limitPattern = /\b(quota_exceeded|limit_exceeded|machine_limit|sandbox_limit|max_machines|plan_limit|spec_not_allowed|template_not_allowed|no_capacity|insufficient_capacity|rate_limit|too_many_requests)\b|limit (reached|exceeded)|quota exceeded|maximum (number of )?(machines?|sandboxes?|instances?)|plan allows (at most|only)|too many requests/i;
+
+export async function command(
+  program: string,
+  args: string[],
+  label: string,
+  timeout: number,
+  format: "json" | "text" = "json",
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<unknown> {
   let output: string;
   try {
     ({ stdout: output } = await execute(program, args, {
       timeout,
       killSignal: "SIGKILL",
       maxBuffer: 16 * 1024 * 1024,
+      env,
     }));
   } catch (cause) {
     const error = cause as { code?: unknown; killed?: boolean; stderr?: string; stdout?: string };
@@ -43,11 +60,13 @@ export async function command(program: string, args: string[], label: string, ti
     const diagnostic = [error.stderr, error.stdout].join("\n");
     if (error.killed) throw new Error(label + " exceeded its deadline");
     if (error.code === "ENOENT") throw new Error(program + " was not found on PATH");
+    const limited = (exitCode === 75 && program === "instabox") || limitPattern.test(diagnostic);
     throw new CommandError(
       label + (exitCode === 75 && program === "instabox" ? ": instabox has no capacity or reported a retryable server error" : " exited " + exitCode),
       exitCode,
       /\b(name_conflict|already_exists|name_taken)\b|already (exists|in use)|name is taken/i.test(diagnostic),
       diagnostic,
+      limited,
     );
   }
   if (format === "text") return output.trim();
@@ -83,14 +102,18 @@ const snapshotSchema = z.object({
 export type Snapshot = z.infer<typeof snapshotSchema>;
 
 export class Instabox {
-  constructor(readonly deadline: Deadline) {}
+  readonly env: NodeJS.ProcessEnv;
+
+  constructor(readonly deadline: Deadline, readonly account: Account = { name: "default" }, baseEnv: NodeJS.ProcessEnv = process.env) {
+    this.env = accountEnv(account, baseEnv);
+  }
 
   async call(args: string[], label: string, cap?: number): Promise<unknown> {
     const separator = args.indexOf("--");
     const flags = separator === -1
       ? [...args, "--json"]
       : [...args.slice(0, separator), "--json", ...args.slice(separator)];
-    return await command("instabox", flags, "instabox " + label, this.deadline.remaining(cap));
+    return await command("instabox", flags, "instabox " + label, this.deadline.remaining(cap), "json", this.env);
   }
 
   async boxes(): Promise<Box[]> {

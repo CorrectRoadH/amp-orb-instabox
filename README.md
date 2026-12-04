@@ -129,14 +129,61 @@ amp orb provider "$PWD/dist/amp-orb-instabox.mjs"
 
 ---
 
-## 3. Instabox Free Plan
+## 3. Instabox Free Plan & Multi-Key Auto-Fallback
 
-If your Instabox workspace is on the **Free** plan, there are two plan limits to account for:
+### Single Paid Key vs. Multi-Key Pool
 
-1. Idle timeout must be `30m` (`AOI_AUTO_SUSPEND=30m`; Instabox may suspend idle orbs between Amp jobs).
+- **Paid account (single key)**: One `INSTABOX_API_KEY` can run multiple concurrent orbs—no extra setup or proxy needed.
+- **Multiple keys (paid or free, with automatic fallback)**: You can configure a pool of Instabox keys. When creating a new orb, the provider prefers accounts that already have the project snapshot, then picks the least-loaded account; if an account hits a normal platform limit (e.g., Free plan's 1-instance limit, quota exceeded, or `no_capacity`), it automatically falls back to the next account. If every account is at its limit, the normal limit error is returned.
+- **Proxies are optional**: Leave `proxy` unset if you don't need per-key proxies, or assign a different HTTP/HTTPS/SOCKS5 proxy to each key.
+
+#### Option 1: Simple Multi-Key in `.env` (no per-key proxy)
+
+```dotenv
+INSTABOX_API_KEYS=ibk_key1,ibk_key2,ibk_key3
+```
+
+#### Option 2: Multi-Key with Per-Key Proxy / `autoSuspend` (`AOI_ACCOUNTS`)
+
+Copy [`accounts.example.json`](accounts.example.json) to `accounts.json` (already ignored by Git):
+
+```json
+[
+  {
+    "name": "free-1",
+    "apiKey": "ibk_...",
+    "proxy": "http://user:pass@proxy1.example.com:8080",
+    "autoSuspend": "30m"
+  },
+  {
+    "name": "free-2",
+    "apiKey": "ibk_...",
+    "proxy": "socks5://127.0.0.1:1081",
+    "autoSuspend": "30m"
+  },
+  {
+    "name": "paid-1",
+    "apiKey": "ibk_..."
+  }
+]
+```
+
+Then point `AOI_ACCOUNTS` to the file path (or pass the JSON array inline) in `.env`:
+
+```dotenv
+AOI_ACCOUNTS=./accounts.json
+```
+
+> **Note:** `image sync`, `doctor`, and `prune` automatically run across all configured accounts. Project snapshots (`ORB_SNAPSHOT_ID`) belong to the Instabox workspace where they were saved; if that account is full when spawning, another account falls back to its base snapshot.
+
+### Instabox Free Plan Notes
+
+If any Instabox workspace is on the **Free** plan, there are two plan limits:
+
+1. Idle timeout must be `30m` (`AOI_AUTO_SUSPEND=30m` globally, or `"autoSuspend": "30m"` per account in `accounts.json`).
 2. Only **4 vCPUs / 8192 MiB** is allowed.
 
-Uncomment these two lines in `.env` (using the ready-made [`types.free.json`](types.free.json)):
+For Free-only setups, uncomment these lines in `.env` (using the ready-made [`types.free.json`](types.free.json)):
 
 ```dotenv
 AOI_AUTO_SUSPEND=30m
@@ -155,7 +202,9 @@ AOI_TYPES=/app/types.free.json
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
 | `AMP_ORB_PROVIDER_TOKEN` | Yes | — | Provider token from Amp (**Settings → Orbs**). Keep one provider process per token. |
-| `INSTABOX_API_KEY` | Yes | — | Instabox workspace API key with `machines:{read,write,delete}` and `images:{read,write,delete}`. |
+| `INSTABOX_API_KEY` | One of the 3 | — | Single Instabox workspace API key with `machines:{read,write,delete}` and `images:{read,write,delete}`. |
+| `INSTABOX_API_KEYS` | One of the 3 | — | Comma-separated list of Instabox API keys for multi-account auto-fallback (no per-key proxy). Overrides `INSTABOX_API_KEY`. |
+| `AOI_ACCOUNTS` | One of the 3 | — | Path to a JSON file (see [`accounts.example.json`](accounts.example.json)) or inline JSON array of `{ name?, apiKey, proxy?, autoSuspend? }` for multi-account fallback and optional per-key proxies. Overrides `INSTABOX_API_KEYS` and `INSTABOX_API_KEY`. |
 | `AOI_TYPES` | No | Built-in [`types.json`](types.json) | Path to a JSON map of `ORB_TYPE` → `{ vcpus, memMiB }`. Must include a `default` entry and only sizes allowed by your plan. Use [`types.free.json`](types.free.json) for Free. |
 | `AOI_AUTO_SUSPEND` | No | `0` | Instabox idle auto-suspend duration. `0` lets Amp control pauses. **Must be `30m` on the Free plan.** |
 | `AOI_BASE_TEMPLATE` | No | `minimal` | Instabox template used by `image sync` to rebuild Amp's image (Pro plan and up: lean 8 GiB root, no desktop/VNC/Docker). Falls back to `instabox snapshot import` when set to `none`, on the Free plan, or if the image OS differs. |

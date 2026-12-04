@@ -12,7 +12,7 @@ async function main(args: string[], env: NodeJS.ProcessEnv): Promise<void> {
     if (args.length === 4 && args[2] === "--image" && args[3]) return syncImage(args[3], env);
   }
   if (args.length === 1 && args[0] === "prune") {
-    return prune((env.AOI_PROJECTS ?? "").split(",").map(project => project.trim()).filter(Boolean));
+    return prune((env.AOI_PROJECTS ?? "").split(",").map(project => project.trim()).filter(Boolean), env);
   }
   if (args[0] === "doctor" && (args.length === 1 || (args.length === 2 && args[1] === "--check-only"))) {
     return doctor(env, args[1] === "--check-only");

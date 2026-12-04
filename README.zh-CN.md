@@ -129,14 +129,61 @@ amp orb provider "$PWD/dist/amp-orb-instabox.mjs"
 
 ---
 
-## 3. Instabox Free 免费套餐配置
+## 3. 多 Key 自动切换、独立代理与 Free 套餐配置
 
-如果你的 Instabox 账号是 **Free（免费）套餐**，有两个套餐限制需要注意：
+### 单 Key（付费）与多 Key 池（付费/免费通用）
 
-1. 空闲自动挂起时间必须设为 `30m`（`AOI_AUTO_SUSPEND=30m`；空闲期间 Instabox 可能会自动挂起 Orb）。
+- **付费账号（单 Key）**：只需配置一个 `INSTABOX_API_KEY` 即可同时开多个 Orb 实例，无需配置代理或额外文件。
+- **多 Key 自动 Fallback（付费、免费或混用均支持）**：可以配置多个 Instabox Key。新建 Orb 时，会优先选择已有该项目快照的账号、再优先选择当前沙箱数最少的账号；当某个账号触发正常平台限制（例如 Free 套餐单实例上限、配额满、`no_capacity`）时，自动顺延尝试下一个 Key；所有 Key 都受限时正常返回限制错误。
+- **代理完全可选**：不需要代理时直接不填 `proxy` 即可；有需要时可为每个 Key 单独指定不同的 HTTP/HTTPS/SOCKS5 代理。
+
+#### 方式 1：在 `.env` 中直接填多个 Key（无需独立代理）
+
+```dotenv
+INSTABOX_API_KEYS=ibk_key1,ibk_key2,ibk_key3
+```
+
+#### 方式 2：使用 `AOI_ACCOUNTS` 为每个 Key 单独配代理 / `autoSuspend`
+
+复制 [`accounts.example.json`](accounts.example.json) 为 `accounts.json`（已在 `.gitignore` 中，不会被提交）：
+
+```json
+[
+  {
+    "name": "free-1",
+    "apiKey": "ibk_...",
+    "proxy": "http://user:pass@proxy1.example.com:8080",
+    "autoSuspend": "30m"
+  },
+  {
+    "name": "free-2",
+    "apiKey": "ibk_...",
+    "proxy": "socks5://127.0.0.1:1081",
+    "autoSuspend": "30m"
+  },
+  {
+    "name": "paid-1",
+    "apiKey": "ibk_..."
+  }
+]
+```
+
+然后在 `.env` 中指向该文件路径（或直接写入一行 JSON 数组）：
+
+```dotenv
+AOI_ACCOUNTS=./accounts.json
+```
+
+> **说明：** `image sync`、`doctor`、`prune` 都会自动遍历所有已配置的账号。项目快照（`ORB_SNAPSHOT_ID`）属于保存它的那个 Instabox 工作区；若该账号满额顺延到其他账号，会退回从基础镜像冷启动。
+
+### Instabox Free 免费套餐说明
+
+如果账号（或部分账号）是 **Free（免费）套餐**，有两个套餐限制需要注意：
+
+1. 空闲自动挂起时间必须设为 `30m`（全局设 `AOI_AUTO_SUSPEND=30m`，或在 `accounts.json` 中为对应账号设 `"autoSuspend": "30m"`）。
 2. 仅支持 **4 vCPUs / 8192 MiB** 一种规格。
 
-直接取消注释 `.env` 中的以下两行即可（项目已内置 [`types.free.json`](types.free.json)）：
+纯 Free 账号配置可直接取消注释 `.env` 中的以下两行（项目已内置 [`types.free.json`](types.free.json)）：
 
 ```dotenv
 AOI_AUTO_SUSPEND=30m
@@ -155,7 +202,9 @@ AOI_TYPES=/app/types.free.json
 | 变量名 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `AMP_ORB_PROVIDER_TOKEN` | 是 | — | Amp 控制台 **Settings → Orbs** 生成的 Provider Token。每个 Token 只运行一个进程。 |
-| `INSTABOX_API_KEY` | 是 | — | Instabox 工作区 API Key，需包含 `machines:{read,write,delete}` 和 `images:{read,write,delete}`。 |
+| `INSTABOX_API_KEY` | 三选一 | — | 单个 Instabox 工作区 API Key，需包含 `machines:{read,write,delete}` 和 `images:{read,write,delete}`。 |
+| `INSTABOX_API_KEYS` | 三选一 | — | 逗号分隔的多个 Instabox API Key（自动 Fallback，不配独立代理）。优先于 `INSTABOX_API_KEY`。 |
+| `AOI_ACCOUNTS` | 三选一 | — | 多账号 JSON 文件路径（见 [`accounts.example.json`](accounts.example.json)）或内联 JSON 数组，每项支持 `{ name?, apiKey, proxy?, autoSuspend? }`。优先于 `INSTABOX_API_KEYS` 和 `INSTABOX_API_KEY`。 |
 | `AOI_TYPES` | 否 | 内置 [`types.json`](types.json) | `ORB_TYPE` → `{ vcpus, memMiB }` 规格映射 JSON 文件路径。必须包含 `default` 项，且所有规格须在套餐允许范围内。Free 套餐请用 [`types.free.json`](types.free.json)。 |
 | `AOI_AUTO_SUSPEND` | 否 | `0` | Instabox 空闲自动挂起时长。默认 `0` 表示由 Amp 控制暂停。**Free 套餐必须设为 `30m`。** |
 | `AOI_BASE_TEMPLATE` | 否 | `minimal` | `image sync` 重建 Amp 镜像时使用的 Instabox 模板（Pro 及以上套餐默认 `minimal`：8 GiB 精简根分区，无桌面/VNC/Docker）。设为 `none`、处于 Free 套餐、或镜像发行版不匹配时会自动回退到 `instabox snapshot import`。 |
