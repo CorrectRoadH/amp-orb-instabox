@@ -219,7 +219,14 @@ AOI_TYPES=/app/types.free.json
 
 ### Sync Base Images (`image sync`)
 
-Run `image sync` on startup and schedule it daily to pick up new Amp orb images. Each sync resolves the `linux/amd64` OCI digest and only retires the previous base snapshot once the new one is `ready`.
+`image sync` turns Amp's OCI orb image into a ready **base snapshot** (`aoi-img-<image-hash>-<digest12>`) inside your Instabox workspace(s), so every new orb boots from it quickly:
+
+- **Idempotent**: Resolves the latest `linux/amd64` OCI digest via `crane`. If a `ready` base snapshot for that digest already exists, it exits immediately without re-importing.
+- **Zero-downtime updates**: When Amp publishes a newer orb image, `image sync` builds/imports the new base snapshot first and deletes the previous base snapshot only after the new one is `ready`.
+- **Multi-account**: Syncs every configured Instabox account automatically.
+- **Does not touch project snapshots**: Only manages base image snapshots (`aoi-img-*`), never project snapshots (`aoi-snap-*`).
+
+Run `image sync` on startup and schedule it daily to stay up to date with new Amp orb images.
 
 ```sh
 # Local
