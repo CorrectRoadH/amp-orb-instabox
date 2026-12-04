@@ -3,6 +3,7 @@ import { ZodError } from "zod";
 import { defaultImage } from "./config.js";
 import { dispatch } from "./dispatch.js";
 import { CommandError } from "./instabox.js";
+import { serveMetrics } from "./metrics.js";
 import { doctor, prune, syncImage } from "./maintenance.js";
 
 async function main(args: string[], env: NodeJS.ProcessEnv): Promise<void> {
@@ -17,7 +18,11 @@ async function main(args: string[], env: NodeJS.ProcessEnv): Promise<void> {
   if (args[0] === "doctor" && (args.length === 1 || (args.length === 2 && args[1] === "--check-only"))) {
     return doctor(env, args[1] === "--check-only");
   }
-  throw new Error("Usage: amp-orb-instabox [dispatch | image sync [--image REF] | prune | doctor [--check-only]]");
+  if (args.length === 2 && args[0] === "metrics" && args[1] === "serve") {
+    await serveMetrics(env);
+    return;
+  }
+  throw new Error("Usage: amp-orb-instabox [dispatch | image sync [--image REF] | prune | doctor [--check-only] | metrics serve]");
 }
 
 try {

@@ -1,3 +1,5 @@
+import { createServer } from "node:http";
+import { once } from "node:events";
 import { execFile } from "node:child_process";
 import { mkdtemp, copyFile, chmod, readFile, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -26,6 +28,7 @@ interface Step {
   output?: unknown;
   exit?: number;
   hang?: boolean;
+  stderr?: string;
 }
 function list(...states: string[]): Step {
   return { starts: ["ls"], output: states.map(box) };
@@ -425,5 +428,74 @@ describe("multi-account and per-key proxy", () => {
         snapshots(snapshot("sn_2", name)),
       ],
     }, { AOI_ACCOUNTS: inline }, ["image", "sync", "--image", image]);
+  });
+});
+
+describe("dispatch metrics", () => {
+  it("reports completed job paths and limited failures without dispatch credentials", async () => {
+    const events: unknown[] = [];
+    const server = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk);
+      events.push({ path: req.url, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) });
+      res.writeHead(204).end();
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Expected a TCP listener");
+    const AOI_METRICS_URL = "http://127.0.0.1:" + address.port;
+    try {
+      await run([list(), snapshots(base), { starts: ["create"] }, list("running"), ...prepare], { AOI_METRICS_URL });
+      await run([list("suspended"), { starts: ["resume"] }, list("running"), ...prepare], { AOI_METRICS_URL });
+      const snapshotId = "project";
+      // Freeze Date.now in the dispatch child so its generated snapshot name is deterministic.
+      const injection = join(folder, "clock.cjs");
+      const timestamp = 1767225600;
+      await writeFile(injection, "Date.now = () => " + timestamp * 1000);
+      await run([list("running"), snapshots(), { starts: ["snapshot", "save"] },
+        snapshots(snapshot("saved", snapshotPrefix(snapshotId) + timestamp)), { starts: ["suspend"] }], {
+        AOI_METRICS_URL, ORB_OPERATION: "pause", ORB_SNAPSHOT_ID: snapshotId, NODE_OPTIONS: "--require=" + injection,
+      });
+      await run([list()], { AOI_METRICS_URL, ORB_OPERATION: "delete" });
+      await expect(run([list(), snapshots(base), { starts: ["create"], exit: 75 }], { AOI_METRICS_URL }))
+        .rejects.toMatchObject({ code: 75 });
+
+      expect(events).toEqual([
+        ["spawn", "success", "default", "created_base"],
+        ["spawn", "success", "default", "resumed"],
+        ["pause", "success", "default", "snapshot_saved"],
+        ["delete", "success", "", "missing"],
+        ["spawn", "limited", "", "none"],
+      ].map(([operation, outcome, account, path]) => ({
+        path: "/events", body: { operation, outcome, account, path, durationSeconds: expect.any(Number) },
+      })));
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
+  it("preserves output and exit code when the sidecar is unset, unreachable, or stalls", async () => {
+    const child = async (url?: string) => {
+      await script([{ starts: ["ls"], exit: 75 }]);
+      return exec(executable, [], { env: { ...env, AOI_METRICS_URL: url }, timeout: 2500 })
+        .catch(({ code, stdout, stderr }) => ({ code, stdout, stderr }));
+    };
+    const expected = await child();
+    expect(expected).toEqual({ code: 75, stdout: "", stderr: expect.stringContaining("instabox ls") });
+
+    const hung = createServer(() => {});
+    hung.listen(0, "127.0.0.1");
+    await once(hung, "listening");
+    const address = hung.address();
+    if (!address || typeof address === "string") throw new Error("Expected a TCP listener");
+    const url = "http://127.0.0.1:" + address.port;
+    try {
+      expect(await child(url)).toEqual(expected);
+    } finally {
+      hung.closeAllConnections();
+      await new Promise<void>(resolve => hung.close(() => resolve()));
+    }
+    expect(await child(url)).toEqual(expected);
   });
 });

@@ -1,3 +1,4 @@
+import { sendJobEvent, type JobProgress } from "./job-event.js";
 import { accountAutoSuspend, accounts, baseSnapshots, hash, orbPolicy, owner, projectStem, readyNewest, snapshotPrefix, types } from "./config.js";
 import { CommandError, Deadline, Instabox, type Box, type Size, type Snapshot } from "./instabox.js";
 
@@ -117,6 +118,7 @@ async function createAcross(
   name: string,
   orbId: string,
   size: Size,
+  progress: JobProgress,
   failedId?: string,
 ): Promise<Instabox> {
   const imageRef = requireEnv(env, "ORB_IMAGE");
@@ -149,6 +151,8 @@ async function createAcross(
     const candidate = candidates[i];
     try {
       await createOnClient(candidate.client, env, name, orbId, size, candidate.source, failedId);
+      progress.account = candidate.client.account.name;
+      progress.path = candidate.hasProjectSnapshot ? "created_project" : "created_base";
       return candidate.client;
     } catch (error) {
       if (error instanceof CommandError && error.limited && i + 1 < candidates.length) {
@@ -162,7 +166,7 @@ async function createAcross(
   throw lastLimitError;
 }
 
-async function spawn(clients: Instabox[], env: NodeJS.ProcessEnv, name: string, orbId: string): Promise<void> {
+async function spawn(clients: Instabox[], env: NodeJS.ProcessEnv, name: string, orbId: string, progress: JobProgress): Promise<void> {
   const token = requireEnv(env, "ORB_TOKEN");
   const type = env.ORB_TYPE || "default";
   const sizes = types(env.AOI_TYPES);
@@ -170,6 +174,7 @@ async function spawn(clients: Instabox[], env: NodeJS.ProcessEnv, name: string, 
   const initial = await lookupAcross(clients, name, orbId);
   let box = initial.box;
   let active = initial.client;
+  if (active) progress.account = active.account.name;
   const healthy = initial.healthy;
   let failedId: string | undefined;
   let created = false;
@@ -178,7 +183,7 @@ async function spawn(clients: Instabox[], env: NodeJS.ProcessEnv, name: string, 
       if (created) throw new Error("Sandbox disappeared after create: " + name);
       created = true;
       const targets = active ? [{ client: active, boxCount: 0 }] : healthy;
-      active = await createAcross(targets, env, name, orbId, sizes[type], failedId);
+      active = await createAcross(targets, env, name, orbId, sizes[type], progress, failedId);
     } else if (box.state === "error") {
       if (created) throw new Error("New sandbox entered error state: " + name);
       log("Removing failed sandbox " + name);
@@ -186,6 +191,7 @@ async function spawn(clients: Instabox[], env: NodeJS.ProcessEnv, name: string, 
       await active!.removeBox(box.id);
     } else if (box.state === "suspended" || box.state === "stopped") {
       const action = box.state === "suspended" ? "resume" : "start";
+      if (!created) progress.path = action === "resume" ? "resumed" : "started";
       log(action + " " + name);
       await active!.call([action, box.id, "--no-vault"], action);
     } else if (settling.has(box.state)) {
@@ -197,6 +203,7 @@ async function spawn(clients: Instabox[], env: NodeJS.ProcessEnv, name: string, 
     box = await lookup(active!, name, orbId);
   }
 
+  if (progress.path === "none") progress.path = "running";
   log("Preparing " + name);
   await active!.exec(box.id, 'test "$(id -un)" = user && sudo -n hostname localhost && sudo -n mkdir -p /home/user && sudo -n chown user /home/user && test -w /home/user');
   log("Starting bootstrap for " + name);
@@ -206,7 +213,7 @@ async function spawn(clients: Instabox[], env: NodeJS.ProcessEnv, name: string, 
   });
 }
 
-async function save(instabox: Instabox, box: Box, snapshotId: string): Promise<void> {
+async function save(instabox: Instabox, box: Box, snapshotId: string, progress: JobProgress): Promise<void> {
   const limit = new Deadline(instabox.deadline.remaining(480_000));
   const snapshotCli = new Instabox(limit, instabox.account, instabox.env);
   const prefix = snapshotPrefix(snapshotId);
@@ -231,6 +238,7 @@ async function save(instabox: Instabox, box: Box, snapshotId: string): Promise<v
     await limit.poll();
   }
 
+  progress.path = "snapshot_saved";
   const matching = snapshots.filter(snapshot => projectStem(snapshot.name) === prefix);
   const keep = readyNewest(matching);
   for (const snapshot of matching) {
@@ -243,21 +251,44 @@ async function save(instabox: Instabox, box: Box, snapshotId: string): Promise<v
 
 export async function dispatch(env: NodeJS.ProcessEnv): Promise<void> {
   const op = requireEnv(env, "ORB_OPERATION");
-  if (!["spawn", "pause", "delete"].includes(op)) throw new Error("Unknown ORB_OPERATION: " + op);
+  if (op !== "spawn" && op !== "pause" && op !== "delete") throw new Error("Unknown ORB_OPERATION: " + op);
+  const url = env.AOI_METRICS_URL;
+  const progress: JobProgress = { account: "", path: "none" };
+  if (!url) return dispatchOperation(op, env, progress);
+
+  const started = performance.now();
+  let outcome: "success" | "failure" | "limited" = "success";
+  try {
+    await dispatchOperation(op, env, progress);
+  } catch (error) {
+    outcome = error instanceof CommandError && error.limited ? "limited" : "failure";
+    throw error;
+  } finally {
+    await sendJobEvent(url, {
+      operation: op, outcome, durationSeconds: (performance.now() - started) / 1000, ...progress,
+    });
+  }
+}
+
+async function dispatchOperation(op: string, env: NodeJS.ProcessEnv, progress: JobProgress): Promise<void> {
   const orbId = requireEnv(env, "ORB_ID");
   const name = orbId.toLowerCase();
   if (!/^amp-[a-z0-9][a-z0-9-]{0,58}$/.test(name)) throw new Error("ORB_ID must be a valid amp- sandbox name");
   const deadline = dispatchDeadline(op, env.ORB_SNAPSHOT_ID);
   const clients = accounts(env).map(account => new Instabox(deadline, account, env));
-  if (op === "spawn") return spawn(clients, env, name, orbId);
+  if (op === "spawn") return spawn(clients, env, name, orbId, progress);
 
   const located = await lookupAcross(clients, name, orbId);
   let box = located.box;
   const instabox = located.client;
+  if (instabox) progress.account = instabox.account.name;
   if (op === "delete") {
     if (box && instabox) {
+      progress.path = "deleted";
       log("Deleting " + name);
       await instabox.removeBox(box.id);
+    } else {
+      progress.path = "missing";
     }
     return;
   }
@@ -275,10 +306,13 @@ export async function dispatch(env: NodeJS.ProcessEnv): Promise<void> {
       await instabox.call(["resume", box.id, "--no-vault"], "resume");
       box = { ...box, state: "running" };
     }
-    await save(instabox, box, env.ORB_SNAPSHOT_ID);
+    await save(instabox, box, env.ORB_SNAPSHOT_ID, progress);
   }
   if (box.state === "running") {
+    if (!env.ORB_SNAPSHOT_ID) progress.path = "suspended";
     log("Suspending " + name);
     await instabox.call(["suspend", box.id], "suspend");
+  } else if (!env.ORB_SNAPSHOT_ID) {
+    progress.path = "already_paused";
   }
 }

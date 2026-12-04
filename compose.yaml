@@ -18,9 +18,24 @@ services:
       - .env
     environment:
       - AOI_ACCOUNTS=/app/accounts.json
+      - AOI_METRICS_URL=http://127.0.0.1:9465
     volumes:
       - ./accounts.json:/app/accounts.json:ro
     depends_on:
       image-sync:
         condition: service_completed_successfully
+    restart: unless-stopped
+
+
+  metrics:
+    image: amp-orb-instabox:local
+    network_mode: "service:provider"
+    entrypoint: []
+    command: ["/app/dispatch.mjs", "metrics", "serve"]
+    env_file:
+      - .env
+    environment:
+      - AOI_ACCOUNTS=/app/accounts.json
+    volumes:
+      - ./accounts.json:/app/accounts.json:ro
     restart: unless-stopped

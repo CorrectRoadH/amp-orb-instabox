@@ -319,6 +319,12 @@ docker run -d --name amp-orb-instabox --restart unless-stopped \
 
 ---
 
+### 监控指标
+
+Compose 和 Kubernetes 通过 `metrics serve` 启动 sidecar，与 provider 共用 Instabox 账号配置。Prometheus 从 `AOI_METRICS_ADDR`（默认 `0.0.0.0:9464`）采集 `GET /metrics`，同一端口也提供 `GET /healthz`。sidecar 每隔 `AOI_METRICS_INTERVAL`（默认 `60s`）刷新账号库存。
+
+在 provider 上设置 `AOI_METRICS_URL=http://127.0.0.1:9465`，即可上报任务结果和耗时。`AOI_METRICS_EVENTS_ADDR` 默认监听 `127.0.0.1:9465`，接收 `POST /events`。指标名和标签见[指标契约](docs/DESIGN.md#metrics)。
+
 ## 7. 常见问题排查
 
 - **报错 `accounts.json not found`**：在工作目录执行 `cp accounts.example.json accounts.json` 并填入 Key，或通过 `AOI_ACCOUNTS` 指定路径/内联 JSON。

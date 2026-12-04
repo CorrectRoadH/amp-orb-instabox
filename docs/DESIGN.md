@@ -142,6 +142,72 @@ Not used, and why:
 - `create` uses `--idempotency-key <ORB_ID>-<source snapshot>` so a retried spawn after a timeout reuses the first create instead of making a second box. Error recovery adds the failed sandbox ID hash to distinguish the replacement request. A name conflict re-runs the ownership-checked lookup.
 - `exit 75` (`no_capacity`) from instabox is passed through as a clear "instabox has no capacity" error.
 
+## Metrics
+
+`amp orb provider` runs dispatch as a short process per job, so nothing of ours lives long enough to serve `/metrics`. A separate long-running command does:
+
+```
+amp orb provider ──▶ dispatch (per job) ──POST /events (127.0.0.1, best effort)──▶ amp-orb-instabox metrics serve ──GET /metrics──▶ Prometheus / VictoriaMetrics
+                                                                                         │ every AOI_METRICS_INTERVAL
+                                                                                         └──▶ instabox ls / snapshot ls / usage (per account)
+```
+
+`metrics serve` stays stateless like the rest of the program: inventory is re-read from Instabox, and job counters live in memory, resetting on restart (normal for Prometheus counters).
+
+### Listeners
+
+- `AOI_METRICS_ADDR` (default `0.0.0.0:9464`): `GET /metrics` (Prometheus text format 0.0.4) and `GET /healthz`. Nothing else, and no writes.
+- `AOI_METRICS_EVENTS_ADDR` (default `127.0.0.1:9465`): `POST /events` only. Binding it to loopback keeps other pods from forging job counters. A body that is not a valid event gets a `400` response and is not counted.
+- A scrape never calls Instabox. It returns the cached result of the last collection.
+
+### Inventory collection
+
+Every `AOI_METRICS_INTERVAL` (default `60s`), for each account in parallel, with a 30 s deadline per account:
+
+- `instabox ls --json`: sandboxes. Those with `managed-by=amp-orb-instabox` are orbs. All others count as unmanaged (they still use plan slots).
+- `instabox snapshot ls --json`: snapshots. `aoi-img-*` = `base`, `aoi-snap-*` = `project`, anything else = `other`.
+- `instabox usage --json`: `org.tier`. Fetched only on the first collection and then every 30 minutes.
+
+If an account fails, it gets `aoi_account_up=0`, its inventory series are dropped (not kept stale), and the error is logged with the account name only. The `account` label is always `Account.name`, never the key or the proxy URL.
+
+### Job events
+
+When `AOI_METRICS_URL` is set (for example `http://127.0.0.1:9465`), dispatch sends one `POST $AOI_METRICS_URL/events` as it finishes, on success or failure:
+
+```json
+{ "operation": "spawn|pause|delete", "outcome": "success|failure|limited", "durationSeconds": 12.3,
+  "account": "free-1", "path": "running|resumed|started|created_project|created_base|suspended|snapshot_saved|already_paused|stopped|deleted|missing|none" }
+```
+
+- `outcome=limited` when the final error is a `CommandError` with `limited` (plan or capacity limit).
+- `account` is the account that held or got the box, or `""` when none did.
+- `path` says what dispatch did: spawn returns `running`, `resumed`, `started`, `created_project` or `created_base`. Pause returns `snapshot_saved` (a snapshot was saved, whatever the final state), `suspended`, `already_paused` or `stopped` (archived stop). Delete returns `deleted` or `missing`. Any operation that failed before choosing a path returns `none`.
+- Best effort: a 1 s timeout and all errors ignored. The event never carries tokens, keys or `ORB_ID`, and it never changes the exit code or the stdout/stderr Amp sees. When the URL is unset, dispatch does nothing.
+
+### Metric contract
+
+| Metric | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `aoi_build_info` | gauge | `version` | Always 1 |
+| `aoi_accounts_configured` | gauge | — | Number of accounts in `accounts.json` / `AOI_ACCOUNTS` |
+| `aoi_account_up` | gauge | `account` | 1 if the last collection for the account succeeded |
+| `aoi_account_info` | gauge | `account`, `tier`, `proxy` (`true`/`false`) | Always 1. `tier` is `unknown` until usage was read |
+| `aoi_account_last_success_timestamp_seconds` | gauge | `account` | Unix time of the last successful collection |
+| `aoi_collect_duration_seconds` | gauge | `account` | Duration of the last collection |
+| `aoi_sandboxes` | gauge | `account`, `state` | Managed orbs by Instabox state. `running`, `suspended`, `stopped` and `error` are always emitted (0 when empty); any other state is emitted as seen |
+| `aoi_sandboxes_unmanaged` | gauge | `account` | Sandboxes without `managed-by=amp-orb-instabox` |
+| `aoi_snapshots` | gauge | `account`, `kind` (`base`/`project`/`other`), `status` | Snapshot count |
+| `aoi_base_snapshot_age_seconds` | gauge | `account` | Age of the newest ready base snapshot for `ORB_IMAGE` (default image). Absent when there is none |
+| `aoi_jobs_total` | counter | `operation`, `outcome`, `account`, `path` | Dispatch jobs reported by events |
+| `aoi_job_duration_seconds` | histogram | `operation`, `outcome` | Buckets 1, 5, 10, 30, 60, 120, 180, 300, 450, 600 |
+| `aoi_events_rejected_total` | counter | — | Invalid `/events` bodies |
+
+The server uses Node's built-in `http` module. No metrics library is needed.
+
+### Deployment
+
+Kubernetes runs `metrics serve` as a second container in the provider pod, from the same image (`command: ["/app/dispatch.mjs", "metrics", "serve"]`), with the same Secret. The provider container gets `AOI_METRICS_URL=http://127.0.0.1:9465`. The pod carries `prometheus.io/scrape: "true"`, `prometheus.io/port: "9464"`, `prometheus.io/job: amp-orb-instabox`. Docker Compose adds the same sidecar as a second service that shares the provider's network namespace.
+
 ## Deployment
 
 - `Dockerfile`: Node + `amp` CLI + `instabox` CLI, entrypoint `amp orb provider /app/dispatch.mjs`.

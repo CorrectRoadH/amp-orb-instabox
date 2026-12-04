@@ -319,6 +319,12 @@ See [`examples/kubernetes.yaml`](examples/kubernetes.yaml):
 
 ---
 
+### Metrics
+
+Compose and Kubernetes start a `metrics serve` sidecar with the same Instabox accounts as the provider. Prometheus scrapes `GET /metrics` on `AOI_METRICS_ADDR` (default `0.0.0.0:9464`). The same listener serves `GET /healthz`. The sidecar refreshes account inventory every `AOI_METRICS_INTERVAL` (default `60s`).
+
+Set `AOI_METRICS_URL=http://127.0.0.1:9465` on the provider to report job outcomes and durations. `AOI_METRICS_EVENTS_ADDR` defaults to `127.0.0.1:9465` and accepts `POST /events`. See the [metrics contract](docs/DESIGN.md#metrics) for names and labels.
+
 ## 7. Troubleshooting
 
 - **`accounts.json not found`**: Copy `accounts.example.json` to `accounts.json` in the working directory, or set `AOI_ACCOUNTS` to the file path / inline JSON.

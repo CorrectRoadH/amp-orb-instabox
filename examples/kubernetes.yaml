@@ -11,6 +11,10 @@ spec:
       app: amp-orb-instabox
   template:
     metadata:
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9464"
+        prometheus.io/job: amp-orb-instabox
       labels:
         app: amp-orb-instabox
     spec:
@@ -28,6 +32,18 @@ spec:
       containers:
         - name: provider
           image: registry.example.com/amp-orb-instabox:0.1.0
+          env:
+            - name: AOI_METRICS_URL
+              value: http://127.0.0.1:9465
           envFrom:
             - secretRef:
                 name: amp-orb-instabox
+        - name: metrics
+          image: registry.example.com/amp-orb-instabox:0.1.0
+          command: ["/app/dispatch.mjs", "metrics", "serve"]
+          envFrom:
+            - secretRef:
+                name: amp-orb-instabox
+          ports:
+            - name: metrics
+              containerPort: 9464
