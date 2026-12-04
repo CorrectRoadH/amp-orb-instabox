@@ -87,9 +87,8 @@ export function readyNewest(snapshots: Snapshot[]): Snapshot | undefined {
   )[0];
 }
 
-// Image mode: <base>-<digest12>. Template mode: <base>-<digest12>-t-<template>.
-export function baseSnapshotName(ref: string, digest: string, template?: string): string {
-  return baseName(ref) + "-" + digest.slice(7, 19) + (template ? "-t-" + template : "");
+export function baseSnapshotName(ref: string, digest: string): string {
+  return baseName(ref) + "-" + digest.slice(7, 19);
 }
 
 export function baseSnapshots(snapshots: Snapshot[], ref: string): Snapshot[] {

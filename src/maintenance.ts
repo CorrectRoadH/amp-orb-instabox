@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import setupScript from "../base/setup.sh";
 import { accountAutoSuspend, accounts, baseSnapshotName, baseSnapshots, defaultImage, missingAmpDomains, orbPolicy, owner, projectStem, readyNewest, snapshotPrefix, types, type Account } from "./config.js";
 import { command, CommandError, Deadline, Instabox, sizeSchema } from "./instabox.js";
 
@@ -8,80 +7,15 @@ function log(message: string, prefix = ""): void {
   process.stdout.write(prefix + message + "\n");
 }
 
-type Built = "built" | "unavailable";
-
-// Template mode: replay the image on a lean template (see base/setup.sh).
-async function buildFromTemplate(instabox: Instabox, env: NodeJS.ProcessEnv, pinned: string, name: string, template: string, prefix: string): Promise<Built> {
-  // Named by digest: a builder left by a crashed run is found and replaced.
-  const builder = "aoi-build-" + pinned.split("@sha256:")[1].slice(0, 12);
-  const size = types(env.AOI_TYPES).default;
-  const stale = (await instabox.boxes()).find(candidate => candidate.name === builder && candidate.metadata?.["build-run"] === builder);
-  if (stale) {
-    log("Removing stale builder " + builder, prefix);
-    await instabox.removeBox(stale.id);
-  }
-  log("Building " + name + " on template " + template + " in " + builder, prefix);
-  try {
-    await instabox.call([
-      "create", "--name", builder, "--template", template, "--user", "user",
-      "--vcpus", String(size.vcpus), "--mem-mib", String(size.memMiB),
-      "--auto-suspend", accountAutoSuspend(instabox.account, env), "--meta", "managed-by=" + owner, "--meta", "build-run=" + builder,
-      "--no-vault", "--secrets", "none", "--ready-timeout", "5m",
-    ], "create builder");
-  } catch (error) {
-    if (error instanceof CommandError && /template_not_allowed|spec_not_allowed/.test(error.diagnostic)) {
-      log("Template " + template + " is not available on this plan", prefix);
-      return "unavailable";
-    }
-    throw error;
-  }
-  try {
-    const box = (await instabox.boxes()).find(candidate => candidate.name === builder && candidate.metadata?.["build-run"] === builder);
-    if (!box) throw new Error("Could not find builder sandbox " + builder);
-    const encoded = Buffer.from(setupScript).toString("base64");
-    await instabox.exec(box.id, "echo " + encoded + " | base64 -d > /tmp/aoi-base.sh");
-    const job = z.object({ jobId: z.string().min(1) }).parse(await instabox.call([
-      "exec", box.id, "--background", "--env", "AOI_IMAGE=" + pinned, "--",
-      "sudo -n --preserve-env=AOI_IMAGE bash /tmp/aoi-base.sh",
-    ], "start base setup"));
-    try {
-      await instabox.call(["jobs", "wait", box.id, job.jobId], "base setup");
-    } catch (error) {
-      if (!(error instanceof CommandError)) throw error;
-      const logs = await command("instabox", ["jobs", "logs", box.id, job.jobId], "base setup logs", instabox.deadline.remaining(60_000), "text", instabox.env).catch(() => "");
-      process.stdout.write(String(logs).split("\n").slice(-40).join("\n") + "\n");
-      if (error.exitCode === 3) return "unavailable";
-      throw new Error("Base setup failed with exit " + error.exitCode);
-    }
-    log("Stopping " + builder + " and saving " + name, prefix);
-    await instabox.call(["stop", box.id], "stop builder");
-    await instabox.call(["snapshot", "save", box.id, "--name", name, "--description", "amp-orb-instabox base from " + pinned + " on " + template], "snapshot save");
-    return "built";
-  } finally {
-    const box = (await instabox.boxes()).find(candidate => candidate.name === builder && candidate.metadata?.["build-run"] === builder);
-    if (box) await instabox.removeBox(box.id);
-  }
-}
-
-async function syncAccountImage(instabox: Instabox, ref: string, pinned: string, digest: string, env: NodeJS.ProcessEnv, prefix: string): Promise<void> {
-  const template = env.AOI_BASE_TEMPLATE ?? "minimal";
+async function syncAccountImage(instabox: Instabox, ref: string, pinned: string, digest: string, prefix: string): Promise<void> {
   const existing = baseSnapshots(await instabox.snapshots(), ref);
-  const isReady = (candidate: string) => existing.some(snapshot => snapshot.name === candidate && snapshot.status === "ready");
-
-  let name = template === "none" ? undefined : baseSnapshotName(ref, digest, template);
-  if (name && !isReady(name) && await buildFromTemplate(instabox, env, pinned, name, template, prefix) === "unavailable") {
-    log("Falling back to snapshot import", prefix);
-    name = undefined;
-  }
-  if (!name) {
-    name = baseSnapshotName(ref, digest);
-    if (!isReady(name)) {
-      log("Importing " + name, prefix);
-      const result = z.object({ verified: z.literal(true), digest: z.string().optional() }).parse(
-        await instabox.call(["snapshot", "import", pinned, "--name", name, "--no-entrypoint", "--platform", "linux/amd64"], "snapshot import"),
-      );
-      log("Verified " + (result.digest || digest), prefix);
-    }
+  const name = baseSnapshotName(ref, digest);
+  if (!existing.some(snapshot => snapshot.name === name && snapshot.status === "ready")) {
+    log("Importing " + name, prefix);
+    await instabox.call(["snapshot", "import", pinned, "--name", name, "--no-entrypoint", "--platform", "linux/amd64"], "snapshot import").then(result =>
+      z.object({ verified: z.literal(true), digest: z.literal(digest).optional() }).parse(result),
+    );
+    log("Verified " + pinned, prefix);
   }
 
   const ready = baseSnapshots(await instabox.snapshots(), ref);
@@ -110,7 +44,7 @@ export async function syncImage(ref: string, env: NodeJS.ProcessEnv): Promise<vo
     const prefix = multi ? "[" + account.name + "] " : "";
     const instabox = new Instabox(new Deadline(60 * 60_000), account, env);
     try {
-      await syncAccountImage(instabox, ref, pinned, digest, env, prefix);
+      await syncAccountImage(instabox, ref, pinned, digest, prefix);
     } catch (error) {
       if (!multi) throw error;
       const message = error instanceof Error ? error.message : "Unknown failure";

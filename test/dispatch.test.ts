@@ -253,99 +253,18 @@ describe("maintenance", () => {
       { starts: ["snapshot", "import", image + "@" + digest, "--name", name], output: { digest, verified: true } },
       snapshots(base, snapshot("sn_new", name)),
       { starts: ["snapshot", "rm", "--yes", "sn_base"] },
-    ], { AOI_BASE_TEMPLATE: "none" }, ["image", "sync", "--image", image]);
+    ], {}, ["image", "sync", "--image", image]);
     await run([snapshots(snapshot("sn_new", name)), snapshots(snapshot("sn_new", name))],
-      { AOI_BASE_TEMPLATE: "none" }, ["image", "sync", "--image", image]);
+      {}, ["image", "sync", "--image", image]);
   });
 
   it("keeps the old image when import verification fails", async () => {
     const digest = "sha256:" + "a".repeat(64);
     await fakeOutput("crane", digest + "\n");
     await script([snapshots(base), { starts: ["snapshot", "import"], output: { digest, verified: false } }]);
-    await expect(exec(executable, ["image", "sync", "--image", image], { env: { ...env, AOI_BASE_TEMPLATE: "none" } }))
+    await expect(exec(executable, ["image", "sync", "--image", image], { env: env }))
       .rejects.toMatchObject({ stderr: expect.stringContaining("verified") });
     expect((await readFile(join(folder, "calls.jsonl"), "utf8")).trim().split("\n")).toHaveLength(2);
-  });
-
-  const digest = "sha256:" + "b".repeat(64);
-  const templateName = baseName(image) + "-bbbbbbbbbbbb-t-minimal";
-  const importName = baseName(image) + "-bbbbbbbbbbbb";
-  const buildName = "aoi-build-bbbbbbbbbbbb";
-  function builder(state = "running") {
-    return { starts: ["ls"], output: [{ id: "m_build", name: buildName, state, metadata: { "build-run": buildName } }] };
-  }
-  async function templateRun(steps: Step[]) {
-    await fakeOutput("crane", digest + "\n");
-    return run(steps, {}, ["image", "sync", "--image", image]);
-  }
-  async function templateFail(steps: Step[]) {
-    await fakeOutput("crane", digest + "\n");
-    await script(steps);
-    return exec(executable, ["image", "sync", "--image", image], { env });
-  }
-
-  it("builds the base on the minimal template and removes the builder", async () => {
-    const calls = await templateRun([
-      snapshots(base),
-      list(),
-      { starts: ["create", "--name", buildName, "--template", "minimal", "--user", "user"] },
-      builder(),
-      { starts: ["exec", "m_build"] },
-      { starts: ["exec", "m_build", "--background", "--env", "AOI_IMAGE=" + image + "@" + digest], output: { jobId: "j1" } },
-      { starts: ["jobs", "wait", "m_build", "j1"] },
-      { starts: ["stop", "m_build"] },
-      { starts: ["snapshot", "save", "m_build", "--name", templateName] },
-      builder("stopped"),
-      { starts: ["rm", "--yes", "m_build"] },
-      snapshots(base, snapshot("sn_tpl", templateName)),
-      { starts: ["snapshot", "rm", "--yes", "sn_base"] },
-    ]);
-    expect(calls[2]).toEqual(expect.arrayContaining(["--secrets", "none", "--no-vault"]));
-    expect(calls[4].at(-1)).toMatch(/^echo [A-Za-z0-9+\/=]+ \| base64 -d > \/tmp\/aoi-base.sh$/);
-  });
-
-  it("falls back to snapshot import when the plan cannot use the template", async () => {
-    await templateRun([
-      snapshots(),
-      builder("error"),
-      { starts: ["rm", "--yes", "m_build"] },
-      { starts: ["create", "--name", buildName], exit: 1, output: { error: { code: "template_not_allowed" } } },
-      { starts: ["snapshot", "import", image + "@" + digest, "--name", importName], output: { digest, verified: true } },
-      snapshots(snapshot("sn_new", importName)),
-    ]);
-  });
-
-  it("falls back to snapshot import when setup reports a different distribution", async () => {
-    await templateRun([
-      snapshots(),
-      list(),
-      { starts: ["create", "--name", buildName] },
-      builder(),
-      { starts: ["exec", "m_build"] },
-      { starts: ["exec", "m_build", "--background"], output: { jobId: "j1" } },
-      { starts: ["jobs", "wait", "m_build", "j1"], exit: 3 },
-      { starts: ["jobs", "logs", "m_build", "j1"] },
-      builder(),
-      { starts: ["rm", "--yes", "m_build"] },
-      { starts: ["snapshot", "import", image + "@" + digest, "--name", importName], output: { digest, verified: true } },
-      snapshots(snapshot("sn_new", importName)),
-    ]);
-  });
-
-  it("fails and still removes the builder when setup fails", async () => {
-    await expect(templateFail([
-      snapshots(base),
-      list(),
-      { starts: ["create", "--name", buildName] },
-      builder(),
-      { starts: ["exec", "m_build"] },
-      { starts: ["exec", "m_build", "--background"], output: { jobId: "j1" } },
-      { starts: ["jobs", "wait", "m_build", "j1"], exit: 1 },
-      { starts: ["jobs", "logs", "m_build", "j1"] },
-      builder(),
-      { starts: ["rm", "--yes", "m_build"] },
-    ])).rejects.toMatchObject({ stderr: expect.stringContaining("Base setup failed") });
-    expect((await readFile(join(folder, "calls.jsonl"), "utf8")).trim().split("\n").at(-1)).toContain("rm");
   });
 
   it("preserves referenced project snapshots and removes owned failed sandboxes", async () => {
@@ -505,6 +424,6 @@ describe("multi-account and per-key proxy", () => {
         { starts: ["snapshot", "import", image + "@" + digest, "--name", name], output: { verified: true } },
         snapshots(snapshot("sn_2", name)),
       ],
-    }, { AOI_ACCOUNTS: inline, AOI_BASE_TEMPLATE: "none" }, ["image", "sync", "--image", image]);
+    }, { AOI_ACCOUNTS: inline }, ["image", "sync", "--image", image]);
   });
 });

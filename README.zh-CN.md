@@ -217,7 +217,6 @@ AOI_TYPES=/app/types.free.json
 | `AOI_ACCOUNTS` | 否 | `./accounts.json` | Instabox 账号 JSON 文件路径（见 [`accounts.example.json`](accounts.example.json)）或内联 JSON 数组，每项支持 `{ name?, apiKey, proxy?, autoSuspend? }`。 |
 | `AOI_TYPES` | 否 | 内置 [`types.json`](types.json) | `ORB_TYPE` → `{ vcpus, memMiB }` 规格映射 JSON 文件路径。必须包含 `default` 项，且所有规格须在套餐允许范围内。Free 套餐请用 [`types.free.json`](types.free.json)。 |
 | `AOI_AUTO_SUSPEND` | 否 | `0` | 默认空闲自动挂起时长（`0` 表示由 Amp 控制暂停），可在 `accounts.json` 中按账号覆盖。**Free 套餐必须设为 `30m`。** |
-| `AOI_BASE_TEMPLATE` | 否 | `minimal` | `image sync` 重建 Amp 镜像时使用的 Instabox 模板（Pro 及以上套餐默认 `minimal`：8 GiB 精简根分区，无桌面/VNC/Docker）。设为 `none`、处于 Free 套餐、或镜像发行版不匹配时会自动回退到 `instabox snapshot import`。 |
 | `AOI_SECRETS` | 否 | `none` | 注入到运行中 Orb 沙箱**内部**的 Instabox 组织 Secrets（`none`、`all` 或 `NAME1,NAME2`）。默认 `none` 以避免把个人密钥带入沙箱（Git 凭证由 Amp 自行注入）。 |
 | `AOI_ALLOW_DOMAINS` | 否 | 未设置（不限制） | Orb 出站域名白名单（逗号分隔）。启用时必须包含 Amp 域名（`ampcode.com`、`static.ampcode.com`、`tunnel.ampcode.com`、`storage.googleapis.com`）以及你的 Git 托管域名；`doctor` 会校验 Amp 域名。 |
 | `AOI_PROJECTS` | 否 | 未设置 | 该 Instabox 工作区中可能存在快照的 **所有** Amp 项目 ID（逗号分隔），仅用于 `prune`。 |

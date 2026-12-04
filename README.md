@@ -217,7 +217,6 @@ AOI_TYPES=/app/types.free.json
 | `AOI_ACCOUNTS` | No | `./accounts.json` | Path to the Instabox accounts JSON file (see [`accounts.example.json`](accounts.example.json)) or an inline JSON array of `{ name?, apiKey, proxy?, autoSuspend? }`. |
 | `AOI_TYPES` | No | Built-in [`types.json`](types.json) | Path to a JSON map of `ORB_TYPE` → `{ vcpus, memMiB }`. Must include a `default` entry and only sizes allowed by your plan. Use [`types.free.json`](types.free.json) for Free. |
 | `AOI_AUTO_SUSPEND` | No | `0` | Default Instabox idle auto-suspend duration (`0` lets Amp control pauses). Can be overridden per account in `accounts.json`. **Must be `30m` on the Free plan.** |
-| `AOI_BASE_TEMPLATE` | No | `minimal` | Instabox template used by `image sync` to rebuild Amp's image (Pro plan and up: lean 8 GiB root, no desktop/VNC/Docker). Falls back to `instabox snapshot import` when set to `none`, on the Free plan, or if the image OS differs. |
 | `AOI_SECRETS` | No | `none` | Instabox org Secrets injected *inside* orb sandboxes (`none`, `all`, or `NAME1,NAME2`). Kept `none` by default so personal secrets stay out of orbs (Amp supplies Git credentials itself). |
 | `AOI_ALLOW_DOMAINS` | No | Unset (unrestricted) | Comma-separated outbound domain allow list for orbs. Must include Amp domains (`ampcode.com`, `static.ampcode.com`, `tunnel.ampcode.com`, `storage.googleapis.com`) and your Git host; `doctor` validates Amp's domains. |
 | `AOI_PROJECTS` | No | Unset | Comma-separated list of **all** Amp projects whose snapshots may exist in this Instabox workspace. Used only by `prune`. |
@@ -232,7 +231,7 @@ AOI_TYPES=/app/types.free.json
 `image sync` turns Amp's OCI orb image into a ready **base snapshot** (`aoi-img-<image-hash>-<digest12>`) inside your Instabox workspace(s), so every new orb boots from it quickly:
 
 - **Idempotent**: Resolves the latest `linux/amd64` OCI digest via `crane`. If a `ready` base snapshot for that digest already exists, it exits immediately without re-importing.
-- **Zero-downtime updates**: When Amp publishes a newer orb image, `image sync` builds/imports the new base snapshot first and deletes the previous base snapshot only after the new one is `ready`.
+- **Zero-downtime updates**: When Amp publishes a newer orb image, `image sync` imports the new base snapshot first and deletes the previous base snapshot only after the new one is `ready`.
 - **Multi-account**: Syncs every account in `accounts.json` automatically.
 - **Does not touch project snapshots**: Only manages base image snapshots (`aoi-img-*`), never project snapshots (`aoi-snap-*`).
 
