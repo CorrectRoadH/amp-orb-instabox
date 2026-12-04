@@ -1,0 +1,7 @@
+{
+  "default": { "vcpus": 4, "memMiB": 8192 },
+  "small": { "vcpus": 4, "memMiB": 8192 },
+  "medium": { "vcpus": 4, "memMiB": 8192 },
+  "large": { "vcpus": 4, "memMiB": 8192 },
+  "xxlarge": { "vcpus": 4, "memMiB": 8192 }
+}

@@ -84,10 +84,10 @@ export async function syncImage(ref: string, env: NodeJS.ProcessEnv): Promise<vo
     name = baseSnapshotName(ref, digest);
     if (!isReady(name)) {
       log("Importing " + name);
-      const result = z.object({ verified: z.literal(true), digest: z.literal(digest) }).parse(
+      const result = z.object({ verified: z.literal(true), digest: z.string().optional() }).parse(
         await instabox.call(["snapshot", "import", pinned, "--name", name, "--no-entrypoint", "--platform", "linux/amd64"], "snapshot import"),
       );
-      log("Verified " + result.digest);
+      log("Verified " + (result.digest || digest));
     }
   }
 

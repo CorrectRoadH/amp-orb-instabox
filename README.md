@@ -1,10 +1,264 @@
 # amp-orb-instabox
 
-Run [Amp self-hosted orbs](https://ampcode.com/docs/orbs/self-hosted) on Instabox Linux/amd64 sandboxes. Instabox suspension keeps memory and disk. Project snapshots copy the filesystem for new orbs.
+[English](README.md) | [简体中文](README.zh-CN.md)
 
-## Setup
+Run [Amp self-hosted orbs](https://ampcode.com/docs/orbs/self-hosted) on [Instabox](https://instabox.sh) Linux/amd64 sandboxes.
 
-Build on Node 22.12 or newer on the Node 22 line, or on Node 24 or 26+. The bundled executable runs on Node 20+.
+- **Pause & resume with memory and disk**: Instabox suspension preserves both RAM and filesystem state across Amp orb pauses.
+- **Project snapshots**: Amp project snapshots are saved as Instabox snapshots so new orbs start warm.
+- **Stateless provider**: All state lives in your Instabox workspace—no local database required.
+
+---
+
+## 1. Prerequisites & API Keys
+
+You need **two credentials** before starting:
+
+### 1.1 `AMP_ORB_PROVIDER_TOKEN` (from Amp)
+
+1. Open Amp → **Settings → Orbs**.
+2. Add/create a **self-hosted orb provider**.
+3. Copy the generated provider token (starts with `aop_live_...`).
+
+> **Important:** Run only **one** provider process per `AMP_ORB_PROVIDER_TOKEN`.
+
+### 1.2 `INSTABOX_API_KEY` (from Instabox)
+
+Create an Instabox workspace API key with **all 6 scopes**:
+
+- `machines:read`, `machines:write`, `machines:delete`
+- `images:read`, `images:write`, `images:delete`
+
+You can create it in the Instabox Dashboard, or with the `instabox` CLI:
+
+```sh
+instabox keys create --name amp-orb \
+  --scope machines:read,machines:write,machines:delete,images:read,images:write,images:delete
+```
+
+> **Note:** `instabox keys create` omits `images:write` and `images:delete` by default—make sure all 6 scopes above are included, or `image sync` and snapshot saving will fail.
+
+### 1.3 Where to Put Your Keys
+
+Copy [`.env.example`](.env.example) to `.env` (already ignored by Git) and fill in the two keys:
+
+```sh
+cp .env.example .env
+```
+
+```dotenv
+AMP_ORB_PROVIDER_TOKEN=aop_live_...
+INSTABOX_API_KEY=ibk_...
+```
+
+Where the credentials live depends on how you run the provider:
+
+| Deployment method | Where to put the keys |
+| --- | --- |
+| **Docker Compose (recommended)** | `.env` in the repo root (loaded automatically by `compose.yaml`) |
+| **Local Node.js CLI** | `.env` in the repo root (`set -a; source .env; set +a`) or `export` in your shell |
+| **Standalone Docker** | `provider.env` passed via `--env-file provider.env` |
+| **systemd** | `/etc/amp-orb-instabox/provider.env` (`chmod 600`, root-owned) |
+| **Kubernetes** | Secret named `amp-orb-instabox` (see [`examples/kubernetes.yaml`](examples/kubernetes.yaml)) |
+
+---
+
+## 2. Quick Start
+
+### Option A: Docker Compose (Recommended)
+
+No local Node.js, `amp`, `instabox`, or `crane` installation required—the Docker image bundles everything.
+
+```sh
+git clone https://github.com/CorrectRoadH/amp-orb-instabox.git
+cd amp-orb-instabox
+
+# 1. Create .env and fill in AMP_ORB_PROVIDER_TOKEN and INSTABOX_API_KEY
+cp .env.example .env
+$EDITOR .env
+
+# 2. Build, sync the base image, and start the provider
+docker compose up -d
+
+# 3. Watch logs (initial image sync takes a few minutes)
+docker compose logs -f
+```
+
+`docker compose up -d` runs `image-sync` first and automatically starts `provider` once the base snapshot is ready.
+
+Run a read-only health check anytime:
+
+```sh
+docker compose run --rm --entrypoint /app/dispatch.mjs provider doctor --check-only
+```
+
+### Option B: Run Locally with Node.js
+
+**Requirements:**
+
+- **Node.js**: 22.12+ (on Node 22) or 24+ to build; Node 20+ to run the bundled executable.
+- **CLIs on `PATH`**:
+  - [`amp`](https://ampcode.com) (`npm i -g @ampcode/cli`)
+  - [`instabox`](https://instabox.sh) (`npm i -g instabox`)
+  - [`crane`](https://github.com/google/go-containerregistry/tree/main/cmd/crane) (used by `image sync` to resolve image digests)
+
+```sh
+git clone https://github.com/CorrectRoadH/amp-orb-instabox.git
+cd amp-orb-instabox
+
+# 1. Install dependencies and build dist/amp-orb-instabox.mjs
+npm ci
+npm run build
+
+# 2. Create .env, fill in your keys, and load them into your shell
+cp .env.example .env
+$EDITOR .env
+set -a && source .env && set +a
+
+# 3. Import the base image (required once before first spawn)
+./dist/amp-orb-instabox.mjs image sync
+
+# 4. Run preflight checks
+./dist/amp-orb-instabox.mjs doctor --check-only
+
+# 5. Start the provider
+amp orb provider "$PWD/dist/amp-orb-instabox.mjs"
+```
+
+> `amp orb provider` invokes the executable with no arguments and passes `ORB_OPERATION`, `ORB_ID`, and job-specific environment variables automatically.
+
+---
+
+## 3. Instabox Free Plan
+
+If your Instabox workspace is on the **Free** plan, there are two plan limits to account for:
+
+1. Idle timeout must be `30m` (`AOI_AUTO_SUSPEND=30m`; Instabox may suspend idle orbs between Amp jobs).
+2. Only **4 vCPUs / 8192 MiB** is allowed.
+
+Uncomment these two lines in `.env` (using the ready-made [`types.free.json`](types.free.json)):
+
+```dotenv
+AOI_AUTO_SUSPEND=30m
+# For Docker / Docker Compose:
+AOI_TYPES=/app/types.free.json
+# For local Node.js runs:
+# AOI_TYPES=./types.free.json
+```
+
+> Note: `image sync` and the full `doctor` check each temporarily create one sandbox, so make sure your plan has room for one sandbox during setup.
+
+---
+
+## 4. Configuration Reference
+
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `AMP_ORB_PROVIDER_TOKEN` | Yes | — | Provider token from Amp (**Settings → Orbs**). Keep one provider process per token. |
+| `INSTABOX_API_KEY` | Yes | — | Instabox workspace API key with `machines:{read,write,delete}` and `images:{read,write,delete}`. |
+| `AOI_TYPES` | No | Built-in [`types.json`](types.json) | Path to a JSON map of `ORB_TYPE` → `{ vcpus, memMiB }`. Must include a `default` entry and only sizes allowed by your plan. Use [`types.free.json`](types.free.json) for Free. |
+| `AOI_AUTO_SUSPEND` | No | `0` | Instabox idle auto-suspend duration. `0` lets Amp control pauses. **Must be `30m` on the Free plan.** |
+| `AOI_BASE_TEMPLATE` | No | `minimal` | Instabox template used by `image sync` to rebuild Amp's image (Pro plan and up: lean 8 GiB root, no desktop/VNC/Docker). Falls back to `instabox snapshot import` when set to `none`, on the Free plan, or if the image OS differs. |
+| `AOI_SECRETS` | No | `none` | Instabox org Secrets to expose inside orbs: `none`, `all`, or `NAME1,NAME2`. |
+| `AOI_ALLOW_DOMAINS` | No | Unset (unrestricted) | Comma-separated outbound domain allow list for orbs. Must include Amp domains (`ampcode.com`, `static.ampcode.com`, `tunnel.ampcode.com`, `storage.googleapis.com`) and your Git host; `doctor` validates Amp's domains. |
+| `AOI_PROJECTS` | No | Unset | Comma-separated list of **all** Amp projects whose snapshots may exist in this Instabox workspace. Used by `prune`. |
+| `AMP_API_KEY` | No | Unset | Amp API key for listing project snapshots when running `prune` in an unattended environment. |
+
+---
+
+## 5. Maintenance & Operations
+
+### Sync Base Images (`image sync`)
+
+Run `image sync` on startup and schedule it daily to pick up new Amp orb images. Each sync resolves the `linux/amd64` OCI digest and only retires the previous base snapshot once the new one is `ready`.
+
+```sh
+# Local
+./dist/amp-orb-instabox.mjs image sync
+./dist/amp-orb-instabox.mjs image sync --image <CUSTOM_ORB_IMAGE>
+
+# Docker Compose
+docker compose run --rm image-sync
+docker compose run --rm --entrypoint /app/dispatch.mjs provider image sync --image <CUSTOM_ORB_IMAGE>
+```
+
+> Run one `image sync` per image reference at a time.
+
+### Health Checks (`doctor`)
+
+- `doctor --check-only`: Read-only check of plan limits, `AOI_TYPES`, `AOI_ALLOW_DOMAINS`, base snapshot readiness, and API key scopes.
+- `doctor`: Everything above, plus launches a temporary sandbox to verify the `user` account, passwordless `sudo`, `git >= 2.34`, `amp`, `node`, and `tmux`, then deletes it.
+
+```sh
+# Local
+./dist/amp-orb-instabox.mjs doctor --check-only
+./dist/amp-orb-instabox.mjs doctor
+
+# Docker Compose
+docker compose run --rm --entrypoint /app/dispatch.mjs provider doctor --check-only
+```
+
+### Clean Up (`prune`)
+
+Removes failed (`error`) sandboxes owned by `amp-orb-instabox`. If `AOI_PROJECTS` (and `AMP_API_KEY` if unattended) is set, also removes project snapshots no longer referenced by those Amp projects.
+
+> **Warning:** Only set `AOI_PROJECTS` when it lists **every** Amp project sharing this Instabox workspace; otherwise snapshots from unlisted projects would be pruned. Without `AOI_PROJECTS`, `prune` only removes failed sandboxes.
+
+```sh
+# Local
+./dist/amp-orb-instabox.mjs prune
+
+# Docker Compose
+docker compose run --rm --entrypoint /app/dispatch.mjs provider prune
+```
+
+---
+
+## 6. Production Deployment
+
+### Standalone Docker
+
+```sh
+docker build -t amp-orb-instabox .
+
+# Initial base image sync
+docker run --rm --env-file provider.env \
+  --entrypoint /app/dispatch.mjs amp-orb-instabox image sync
+
+# Run the provider
+docker run -d --name amp-orb-instabox --restart unless-stopped \
+  --env-file provider.env amp-orb-instabox
+```
+
+### systemd
+
+See [`examples/amp-orb-instabox.service`](examples/amp-orb-instabox.service):
+
+1. Place the built `amp-orb-instabox.mjs` at `/opt/amp-orb-instabox/amp-orb-instabox.mjs` and ensure `amp`, `instabox`, and `crane` are on `PATH` (e.g. `/usr/local/bin`).
+2. Create the `amp-orb` service user.
+3. Copy `.env.example` to `/etc/amp-orb-instabox/provider.env`, fill in your keys, and lock down permissions (`chmod 600 /etc/amp-orb-instabox/provider.env`).
+4. Install and enable the unit with `systemctl enable --now amp-orb-instabox`.
+
+### Kubernetes
+
+See [`examples/kubernetes.yaml`](examples/kubernetes.yaml):
+
+1. Build and push the Docker image, then update the `image:` fields in `examples/kubernetes.yaml`.
+2. Create a Secret named `amp-orb-instabox` containing `AMP_ORB_PROVIDER_TOKEN` and `INSTABOX_API_KEY` (plus any optional `AOI_*` keys).
+3. Apply the Deployment. Its `initContainer` syncs the default image before starting the single `provider` replica (`strategy: Recreate` ensures only one provider runs per token).
+
+---
+
+## 7. Troubleshooting
+
+- **`No ready base snapshot` on spawn**: Run `image sync` (or `image sync --image REF` for custom images) before spawning orbs.
+- **`ORB_TYPE ... is unavailable on the current plan` or `Set AOI_AUTO_SUSPEND=30m`**: You are on the Instabox Free plan—see [Section 3 (Instabox Free Plan)](#3-instabox-free-plan).
+- **Permission / 403 error during `image sync` or `pause`**: Your `INSTABOX_API_KEY` is missing `images:write` or `images:delete`. Recreate it with all 6 scopes listed in [Section 1.2](#12-instabox_api_key-from-instabox).
+- **Duplicate/conflicting orb events**: Ensure only **one** provider process is running for a given `AMP_ORB_PROVIDER_TOKEN`.
+
+---
+
+## Development & Architecture
 
 ```sh
 npm ci
@@ -13,48 +267,4 @@ npm test
 npm run build
 ```
 
-Install the Amp and Instabox CLIs and put them on `PATH`. Install [crane](https://github.com/google/go-containerregistry/tree/main/cmd/crane) for image sync. The Docker image includes all three.
-
-Set `AMP_ORB_PROVIDER_TOKEN` to the token from Amp’s Orbs settings and `INSTABOX_API_KEY` to a workspace key with these scopes.
-
-- `machines:read`, `machines:write`, `machines:delete`
-- `images:read`, `images:write`, `images:delete`
-
-Import the base image, run the preflight checks, then start the provider.
-
-```sh
-./dist/amp-orb-instabox.mjs image sync
-./dist/amp-orb-instabox.mjs doctor --check-only
-amp orb provider "$PWD/dist/amp-orb-instabox.mjs"
-```
-
-The provider invokes the executable without arguments. Amp supplies `ORB_OPERATION`, `ORB_ID` and the job-specific environment. Keep one provider process per token.
-
-## Configuration
-
-| Variable | Purpose |
-| --- | --- |
-| `AOI_TYPES` | Path to a JSON size map. The built-in map is [types.json](types.json). Keep only sizes allowed by your plan, including a `default` entry. |
-| `AOI_AUTO_SUSPEND` | Instabox idle timeout. Defaults to `0` so Amp controls pauses. The Free plan requires `30m` and may suspend idle orbs between Amp-issued jobs. |
-| `AOI_BASE_TEMPLATE` | Template `image sync` rebuilds Amp's image on. Defaults to `minimal` (Pro plan and up): no desktop, VNC or Docker daemon from the builder, 8 GiB root. `none`, the free plan, or an image whose distribution differs from the template's falls back to `instabox snapshot import`. |
-| `AOI_SECRETS` | instabox org Secrets to select on each orb (`all`, `none`, or `NAME,NAME`). Defaults to `none`. |
-| `AOI_ALLOW_DOMAINS` | Comma-separated outbound allow list for orbs (instabox network policy). Unset: no restriction. Must include Amp's domains and your Git host; `doctor` checks Amp's. |
-| `AOI_PROJECTS` | Comma-separated list of every Amp project whose snapshots may exist in this Instabox workspace. Used by `prune`. |
-| `AMP_API_KEY` | Amp credentials for the project snapshot inventory when running `prune` in an unattended environment. |
-
-The Free plan allows only 4 vCPUs and 8192 MiB. Use a custom size map for Free with `default` and any configured Amp type names all mapped to that size. Image import and the full doctor check each need room for a temporary sandbox.
-
-## Maintenance
-
-- Run `image sync` at startup and schedule it daily. Use `image sync --image REF` for each custom `ORB_IMAGE`. Run one sync per image reference at a time. The import is pinned to the Linux/amd64 OCI digest. A refreshed copy becomes eligible for spawn only when it is ready.
-- `prune` removes failed sandboxes owned by this provider and project snapshots absent from the configured projects. Set `AOI_PROJECTS` only when it covers the full workspace inventory. Without it, prune only removes failed sandboxes.
-- `doctor` checks configuration, base snapshot presence and the guest toolchain on a temporary sandbox. Use `doctor --check-only` for the read-only checks. If the CLI cannot list key scopes, compare the configured key with the required scopes in the Instabox dashboard.
-
-## Deployment
-
-Build the image with `docker build -t amp-orb-instabox .`. Its entrypoint starts the provider. For a standalone container, run an initial sync with `docker run --rm --env-file provider.env --entrypoint /app/dispatch.mjs amp-orb-instabox image sync`.
-
-- [systemd unit](examples/amp-orb-instabox.service). Install the executable and CLI tools at the paths in the unit, create the `amp-orb` service user, and keep `/etc/amp-orb-instabox/provider.env` readable only by administrators.
-- [Kubernetes Deployment](examples/kubernetes.yaml). Replace the image references and provide a Secret named `amp-orb-instabox` with the two required credentials. The init container syncs the default image and the single provider starts after it succeeds.
-
-See the [design](docs/DESIGN.md) for lifecycle behavior and open live validation items.
+See [docs/DESIGN.md](docs/DESIGN.md) for lifecycle details, naming conventions, and design notes.

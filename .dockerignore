@@ -2,5 +2,8 @@
 !package.json
 !package-lock.json
 !types.json
+!types.free.json
+!base/
+!base/**
 !src/
 !src/**
