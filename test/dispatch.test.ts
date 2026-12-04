@@ -29,6 +29,7 @@ interface Step {
   exit?: number;
   hang?: boolean;
   stderr?: string;
+  idempotencyKey?: string;
 }
 function list(...states: string[]): Step {
   return { starts: ["ls"], output: states.map(box) };
@@ -84,6 +85,31 @@ async function run(steps: Step[], overrides: NodeJS.ProcessEnv = {}, args: strin
 }
 
 describe("spawn", () => {
+  const originalKey = orbId + "-sn_base";
+  const missingMachine = { starts: ["create"], exit: 4, stderr: "machine not found" };
+  const staleCreate = { ...missingMachine, idempotencyKey: originalKey };
+
+  it("retries a stale create key once with a fresh suffix", async () => {
+    const calls = await run([
+      list(), snapshots(base), staleCreate, list(), { starts: ["create"] }, list("running"), ...prepare,
+    ]);
+    expect(calls[4][calls[4].indexOf("--idempotency-key") + 1]).toMatch(new RegExp("^" + originalKey + "-[0-9a-f]{12}$"));
+  });
+
+  it("propagates exit 4 if the fresh create key also fails", async () => {
+    const steps = [list(), snapshots(base), staleCreate, list(), missingMachine];
+    await script(steps);
+    await expect(exec(executable, [], { env })).rejects.toMatchObject({
+      code: 1, stderr: expect.stringContaining("instabox create exited 4"),
+    });
+    const records = await readFile(join(folder, "calls.jsonl"), "utf8");
+    expect(records.trim().split("\n")).toHaveLength(steps.length);
+  });
+
+  it("uses a matching sandbox discovered after a create exit 4", async () => {
+    await run([list(), snapshots(base), staleCreate, list("running"), list("running"), ...prepare]);
+  });
+
   it("creates a missing sandbox with a configured size and bootstraps detached", async () => {
     const calls = await run([list(), snapshots(base), { starts: ["create"] }, list("running"), ...prepare], { ORB_TYPE: "small" });
     expect(calls[2]).toEqual(expect.arrayContaining([

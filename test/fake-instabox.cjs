@@ -25,7 +25,10 @@ const step = routesPath
   : JSON.parse(readFileSync(process.env.FAKE_STEPS, "utf8"))[index];
 const separator = args.indexOf("--");
 const json = args.indexOf("--json");
+const idempotencyKeyFlag = args.indexOf("--idempotency-key");
 if (!step || !step.starts.every((arg, position) => args[position] === arg) ||
+    (step.idempotencyKey !== undefined &&
+      (idempotencyKeyFlag === -1 || args[idempotencyKeyFlag + 1] !== step.idempotencyKey)) ||
     json === -1 || (separator !== -1 && json > separator)) {
   process.stderr.write("Unexpected fake instabox call for " + key + ": " + JSON.stringify(args) + "\n");
   process.exit(97);

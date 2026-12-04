@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { sendJobEvent, type JobProgress } from "./job-event.js";
 import { accountAutoSuspend, accounts, baseSnapshots, hash, orbPolicy, owner, projectStem, readyNewest, snapshotPrefix, types } from "./config.js";
 import { CommandError, Deadline, Instabox, type Box, type Size, type Snapshot } from "./instabox.js";
@@ -98,17 +99,24 @@ async function createOnClient(
 
   const sizeFlags = source.sizeLocked ? [] : ["--vcpus", String(size.vcpus), "--mem-mib", String(size.memMiB)];
   const key = orbId + "-" + source.id + (failedId ? "-" + hash(failedId, 12) : "");
-  const readyTimeout = Math.max(1, Math.floor(instabox.deadline.remaining(240_000) / 1000));
-  log("Creating " + name + " from " + source.name + " on " + instabox.account.name);
-  try {
-    await instabox.call([
+  const create = (idempotencyKey: string) => {
+    const readyTimeout = Math.max(1, Math.floor(instabox.deadline.remaining(240_000) / 1000));
+    return instabox.call([
       "create", "--name", name, "--snapshot", source.id, "--user", "user", ...sizeFlags,
       "--auto-suspend", accountAutoSuspend(instabox.account, env), "--meta", "managed-by=" + owner,
       "--meta", "orb-id=" + orbId, "--no-vault", ...orbPolicy(env),
-      "--ready-timeout", readyTimeout + "s", "--idempotency-key", key,
+      "--ready-timeout", readyTimeout + "s", "--idempotency-key", idempotencyKey,
     ], "create");
+  };
+  log("Creating " + name + " from " + source.name + " on " + instabox.account.name);
+  try {
+    await create(key);
   } catch (error) {
-    if (!(error instanceof CommandError && error.conflict && await lookup(instabox, name, orbId))) throw error;
+    if (!(error instanceof CommandError) || (!error.conflict && error.exitCode !== 4)) throw error;
+    if (await lookup(instabox, name, orbId)) return;
+    if (error.exitCode !== 4) throw error;
+    log("Retrying create for " + name + " on " + instabox.account.name + " after exit 4 and missing sandbox");
+    await create(key + "-" + hash(randomUUID(), 12));
   }
 }
 
