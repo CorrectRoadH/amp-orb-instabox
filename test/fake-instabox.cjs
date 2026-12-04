@@ -38,6 +38,12 @@ if (step.hang) {
   setInterval(() => {}, 10_000);
 } else {
   if (step.stderr) process.stderr.write(step.stderr);
-  process.stdout.write(JSON.stringify(step.output ?? {}));
+  const importCall = args[0] === "ls" && previous && previous.split("\n").map(line => {
+    const entry = JSON.parse(line);
+    return Array.isArray(entry) ? entry : entry.args;
+  }).findLast(call => call[0] === "snapshot" && call[1] === "import");
+  const builder = importCall && importCall[importCall.indexOf("--builder-name") + 1];
+  process.stdout.write(JSON.stringify(step.output ?? {}, (_, value) =>
+    value === "$importBuilder" ? builder : value));
   process.exitCode = step.exit ?? 0;
 }

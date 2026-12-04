@@ -1,26 +1,60 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { accountAutoSuspend, accounts, baseSnapshotName, baseSnapshots, defaultImage, missingAmpDomains, orbPolicy, orbSnapshotOwner, owner, projectStem, readyNewest, snapshotPrefix, types, type Account } from "./config.js";
-import { command, CommandError, Deadline, Instabox, sizeSchema } from "./instabox.js";
+import { evictIdleOrb } from "./hibernate.js";
+import { command, CommandError, Deadline, Instabox, sizeSchema, type Snapshot } from "./instabox.js";
 
 function log(message: string, prefix = ""): void {
   process.stdout.write(prefix + message + "\n");
 }
 
+async function importBaseImage(
+  instabox: Instabox, pinned: string, name: string, existing: Snapshot[], prefix: string,
+): Promise<CommandError | undefined> {
+  const builderName = "aoi-import-" + randomUUID();
+  log("Importing " + name, prefix);
+  let importReturned = false;
+  try {
+    const result = await instabox.call([
+      "snapshot", "import", pinned, "--name", name, "--builder-name", builderName, "--no-entrypoint", "--platform", "linux/amd64",
+    ], "snapshot import", instabox.deadline.remaining() - 30_000);
+    importReturned = true;
+    z.object({ verified: z.literal(true) }).parse(result);
+    if (!(await instabox.snapshots()).some(snapshot => snapshot.name === name && snapshot.status === "ready")) {
+      throw new Error("Imported base snapshot is not ready: " + name);
+    }
+  } catch (error) {
+    const known = new Set(existing.map(snapshot => snapshot.id));
+    const builder = (await instabox.boxes()).find(box => box.name === builderName);
+    if (builder) await instabox.removeBox(builder.id);
+    for (const snapshot of await instabox.snapshots()) {
+      if (snapshot.name === name && snapshot.status !== "ready" && !known.has(snapshot.id)) {
+        await instabox.removeSnapshot(snapshot.id);
+      }
+    }
+    if (!importReturned && error instanceof CommandError && error.limited) return error;
+    throw error;
+  }
+  log("Verified " + pinned, prefix);
+}
+
 async function syncAccountImage(instabox: Instabox, ref: string, pinned: string, digest: string, prefix: string): Promise<void> {
   const existing = baseSnapshots(await instabox.snapshots(), ref);
   const name = baseSnapshotName(ref, digest);
-  if (!existing.some(snapshot => snapshot.name === name && snapshot.status === "ready")) {
-    log("Importing " + name, prefix);
-    const result = await instabox.call(["snapshot", "import", pinned, "--name", name, "--no-entrypoint", "--platform", "linux/amd64"], "snapshot import");
-    z.object({ verified: z.literal(true) }).parse(result);
-    log("Verified " + pinned, prefix);
+  if (existing.some(snapshot => snapshot.name === name && snapshot.status === "ready")) {
+    log("Base snapshot is ready: " + name, prefix);
+    return;
   }
 
-  const ready = baseSnapshots(await instabox.snapshots(), ref);
-  if (!ready.some(snapshot => snapshot.name === name && snapshot.status === "ready")) {
-    throw new Error("Imported base snapshot is not ready: " + name);
+  let limit = await importBaseImage(instabox, pinned, name, existing, prefix);
+  if (limit && await evictIdleOrb([{ client: instabox, boxes: [] }], { preserveOrbSnapshots: true })) {
+    limit = await importBaseImage(instabox, pinned, name, existing, prefix);
   }
+  if (limit) {
+    log("Deferred image sync on " + instabox.account.name + ": " + limit.message, prefix);
+    return;
+  }
+
   for (const snapshot of existing) {
     if (snapshot.name !== name && snapshot.status === "ready") {
       await instabox.removeSnapshot(snapshot.id);

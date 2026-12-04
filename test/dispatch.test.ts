@@ -38,7 +38,7 @@ function snapshots(...values: unknown[]): Step {
   return { starts: ["snapshot", "ls"], output: values };
 }
 
-const tmp = "/tmp/agent-runs/amp-orb-instabox/impl-hibernate";
+const tmp = "/tmp/agent-runs/amp-orb-instabox/impl-sync-limits";
 let buildFolder: string;
 let executable: string;
 let folder: string;
@@ -285,17 +285,111 @@ describe("maintenance", () => {
       snapshots(base, snapshot("sn_new", name)),
       { starts: ["snapshot", "rm", "--yes", "sn_base"] },
     ], {}, ["image", "sync", "--image", image]);
-    await run([snapshots(snapshot("sn_new", name)), snapshots(snapshot("sn_new", name))],
+    await run([snapshots(snapshot("sn_new", name))],
       {}, ["image", "sync", "--image", image]);
   });
 
-  it("keeps the old image when import verification fails", async () => {
+  describe("image sync limits", () => {
     const digest = "sha256:" + "a".repeat(64);
-    await fakeOutput("crane", digest + "\n");
-    await script([snapshots(base), { starts: ["snapshot", "import"], output: { digest, verified: false } }]);
-    await expect(exec(executable, ["image", "sync", "--image", image], { env: env }))
-      .rejects.toMatchObject({ stderr: expect.stringContaining("verified") });
-    expect((await readFile(join(folder, "calls.jsonl"), "utf8")).trim().split("\n")).toHaveLength(2);
+    const name = baseName(image) + "-aaaaaaaaaaaa";
+    const args = ["image", "sync", "--image", image];
+    const limited = { starts: ["snapshot", "import"], exit: 5 };
+    const importSucceeded = { starts: ["snapshot", "import"], output: { verified: true } };
+    const newBase = snapshot("sn_new", name);
+    const hibernateAccount = {
+      AOI_ACCOUNTS: JSON.stringify([{ name: "default", apiKey: "ibk_test", pause: "hibernate" }]),
+    };
+    const failedCleanup = [list(), snapshots(base)];
+
+    beforeEach(async () => fakeOutput("crane", digest + "\n"));
+
+    it("hibernates the oldest eligible orb and retries once while preserving its old snapshot", async () => {
+      const older = { ...box("suspended"), updatedAt: "2026-01-02T00:00:00Z" };
+      const oldestIneligible = "2026-01-01T00:00:00Z";
+      const oldOrb = snapshot("sn_old_orb", "aoi-orb-" + older.name + "-1767000000");
+      const savedOrb = snapshot("sn_orb", "aoi-orb-" + older.name + "-1767312000", "ready", "2026-01-02T00:00:01Z");
+      const calls = await run([
+        snapshots(base, oldOrb), limited, ...failedCleanup,
+        { starts: ["ls"], output: [
+          { ...box("running"), id: "m_running", updatedAt: oldestIneligible },
+          { ...box("stopped"), id: "m_pending", operationId: "op", updatedAt: oldestIneligible },
+          { ...box("stopped"), id: "m_unmanaged", metadata: {}, updatedAt: oldestIneligible },
+          { ...box("stopped"), id: "m_newer", updatedAt: "2026-01-03T00:00:00Z" },
+          { ...older, runStartedAt: "2026-01-02T00:00:00Z" },
+        ] },
+        { starts: ["resume", "m_orb", "--no-vault"] },
+        snapshots(base, oldOrb, savedOrb),
+        { starts: ["rm", "--yes", "m_orb"] },
+        importSucceeded, snapshots(base, newBase, oldOrb, savedOrb),
+        { starts: ["snapshot", "rm", "--yes", "sn_base"] },
+      ], hibernateAccount, args);
+      const imports = calls.filter(call => call[0] === "snapshot" && call[1] === "import");
+      const builders = imports.map(call => call[call.indexOf("--builder-name") + 1]);
+      expect(new Set(builders).size).toBe(2);
+    });
+
+    it.each([
+      { mode: "hibernate", steps: [list("running")] },
+      { mode: "suspend", steps: [] },
+    ])("defers on a $mode account without eligible eviction", async ({ mode, steps }) => {
+      const expected = [snapshots(base), limited, ...failedCleanup, ...steps];
+      await script(expected);
+      const result = await exec(executable, args, { env: {
+        ...env, AOI_ACCOUNTS: JSON.stringify([{ name: "default", apiKey: "ibk_test", pause: mode }]),
+      } });
+      expect(result.stdout).toContain("Deferred image sync on default: instabox snapshot import exited 5");
+      expect((await readFile(join(folder, "calls.jsonl"), "utf8")).trim().split("\n")).toHaveLength(expected.length);
+    });
+
+    it("keeps unrelated hibernated state when no snapshot slot can be freed", async () => {
+      const orphan = snapshot("sn_orphan", "aoi-orb-amp-orphan-1767000000");
+      await script([
+        snapshots(base, orphan), limited, list(), snapshots(base, orphan), list("stopped"),
+        snapshots(base, orphan),
+        { starts: ["usage"], output: { org: { tier: "free" }, limits: { maxSnapshots: 3 } } },
+      ]);
+      const result = await exec(executable, args, { env: { ...env, ...hibernateAccount } });
+      expect(result.stdout).toContain("Deferred image sync on default: instabox snapshot import exited 5");
+      expect((await readFile(join(folder, "calls.jsonl"), "utf8")).trim().split("\n")).toHaveLength(7);
+    });
+
+    it("defers after one failed retry", async () => {
+      const stopped = { ...box("stopped"), runStartedAt: "2026-01-01T00:00:00Z" };
+      const saved = snapshot("sn_orb", "aoi-orb-" + stopped.name + "-1767312000", "ready", "2026-01-02T00:00:01Z");
+      await script([
+        snapshots(base), limited, ...failedCleanup,
+        { starts: ["ls"], output: [stopped] }, snapshots(base, saved),
+        { starts: ["rm", "--yes", "m_orb"] }, limited, ...failedCleanup,
+      ]);
+      const result = await exec(executable, args, { env: { ...env, ...hibernateAccount } });
+      expect(result.stdout).toContain("Deferred image sync on default: instabox snapshot import exited 5");
+    });
+
+    it("keeps ready and preexisting snapshots while cleaning this attempt's leftovers on a non-limit error", async () => {
+      const preexisting = snapshot("sn_preexisting", name, "error");
+      const expected = [
+        snapshots(base, preexisting),
+        { starts: ["snapshot", "import"], exit: 7 },
+        { starts: ["ls"], output: [
+          { id: "m_other_builder", name: "aoi-import-someone-else", state: "stopped" },
+          { id: "m_leftover", name: "$importBuilder", state: "stopped" },
+        ] },
+        { starts: ["rm", "--yes", "m_leftover"] },
+        snapshots(base, preexisting, snapshot("sn_leftover", name, "pending"), snapshot("sn_ready", name)),
+        { starts: ["snapshot", "rm", "--yes", "sn_leftover"] },
+      ];
+      await script(expected);
+      await expect(exec(executable, args, { env: { ...env, ...hibernateAccount } }))
+        .rejects.toMatchObject({ code: 1, stderr: expect.stringContaining("instabox snapshot import exited 7") });
+      const calls = (await readFile(join(folder, "calls.jsonl"), "utf8")).trim().split("\n").map(line => JSON.parse(line));
+      expect(calls.map((call, i) => call.slice(0, expected[i]?.starts.length))).toEqual(expected.map(step => step.starts));
+    });
+
+    it("keeps the old image when import verification fails", async () => {
+      await script([snapshots(base), { starts: ["snapshot", "import"], output: { verified: false } }, ...failedCleanup]);
+      await expect(exec(executable, args, { env })).rejects.toMatchObject({ stderr: expect.stringContaining("verified") });
+      expect((await readFile(join(folder, "calls.jsonl"), "utf8")).trim().split("\n")).toHaveLength(4);
+    });
   });
 
   it("preserves referenced project snapshots and removes owned failed sandboxes", async () => {

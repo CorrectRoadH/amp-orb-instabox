@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { hibernate, orbSnapshots, pauseMode, suspend } from "./hibernate.js";
+import { evictIdleOrb, hibernate, orbSnapshots, pauseMode, suspend } from "./hibernate.js";
 import { sendJobEvent, type JobProgress } from "./job-event.js";
 import { accountAutoSuspend, accounts, baseSnapshots, hash, orbPolicy, owner, projectStem, readyNewest, snapshotPrefix, types } from "./config.js";
 import { CommandError, Deadline, Instabox, type Box, type Size, type Snapshot } from "./instabox.js";
@@ -148,28 +148,6 @@ function stillCreating(error: unknown): boolean {
   return /"createRunning"\s*:\s*true\b/.test(error.diagnostic);
 }
 
-async function idleOrbs(candidates: CreateCandidate[], name: string) {
-  const eligible: { candidate: CreateCandidate; box: Box }[] = [];
-  for (const candidate of candidates) {
-    const { client } = candidate;
-    try {
-      if (await pauseMode(client) !== "hibernate") continue;
-      candidate.boxes = await client.boxes();
-    } catch (error) {
-      log("Could not inspect " + client.account.name + " for eviction: " + (error instanceof Error ? error.message : "unknown error"));
-      continue;
-    }
-    for (const box of candidate.boxes) {
-      if (box.name !== name && box.metadata?.["managed-by"] === owner &&
-          (box.state === "suspended" || box.state === "stopped") && !box.operationId) {
-        eligible.push({ candidate, box });
-      }
-    }
-  }
-  const time = (box: Box) => Date.parse(box.updatedAt ?? "") || Infinity;
-  return eligible.sort((a, b) => time(a.box) - time(b.box) || a.box.name.localeCompare(b.box.name));
-}
-
 async function createAcross(
   healthy: HealthyClient[],
   env: NodeJS.ProcessEnv,
@@ -238,18 +216,20 @@ async function createAcross(
     }
   }
 
-  const [oldest] = await idleOrbs(candidates, name);
-  if (oldest) {
-    const { candidate, box } = oldest;
-    log("Evicting idle orb " + box.name + " from " + candidate.client.account.name);
-    if (await hibernate(candidate.client, box, name) === "hibernated") {
-      try {
-        return await create(candidate);
-      } catch (error) {
-        if (!isLimit(error)) throw error;
-        lastLimit = error;
-        candidate.boxes = candidate.boxes.filter(box => box !== oldest.box);
-      }
+  const eviction = await evictIdleOrb(candidates, {
+    protectedOrb: name,
+    onInspectionError(client, error) {
+      log("Could not inspect " + client.account.name + " for eviction: " + (error instanceof Error ? error.message : "unknown error"));
+    },
+  });
+  if (eviction) {
+    const { candidate, box } = eviction;
+    try {
+      return await create(candidate);
+    } catch (error) {
+      if (!isLimit(error)) throw error;
+      lastLimit = error;
+      candidate.boxes = candidate.boxes.filter(other => other !== box);
     }
   }
   const occupied = candidates.map(({ client, boxes }) =>

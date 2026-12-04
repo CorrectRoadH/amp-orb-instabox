@@ -60,7 +60,8 @@ export async function command(
     const diagnostic = [error.stderr, error.stdout].join("\n");
     if (error.killed) throw new Error(label + " exceeded its deadline");
     if (error.code === "ENOENT") throw new Error(program + " was not found on PATH");
-    const limited = (program === "instabox" && (exitCode === 75 || (args[0] === "create" && exitCode === 5)))
+    const createsMachine = args[0] === "create" || (args[0] === "snapshot" && args[1] === "import");
+    const limited = (program === "instabox" && (exitCode === 75 || (createsMachine && exitCode === 5)))
       || limitPattern.test(diagnostic);
     throw new CommandError(
       label + (exitCode === 75 && program === "instabox" ? ": instabox has no capacity or reported a retryable server error" : " exited " + exitCode),

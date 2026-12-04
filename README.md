@@ -242,7 +242,9 @@ AOI_TYPES=/app/types.free.json
 - **Multi-account**: Syncs every account in `accounts.json` automatically.
 - **Does not touch project snapshots**: Only manages base image snapshots (`aoi-img-*`), never project snapshots (`aoi-snap-*`).
 
-Run `image sync` on startup and schedule it daily to stay up to date with new Amp orb images.
+If an import hits an Instabox limit, `image sync` can hibernate the oldest eligible idle orb on a hibernate account and retry once. If it still cannot import due to the limit, the account is deferred and its ready base snapshots remain available. Other import errors fail the command.
+
+Run `image sync` on startup and schedule it hourly so deferred accounts can sync during the next idle window.
 
 ```sh
 # Local
