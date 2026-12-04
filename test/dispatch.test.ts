@@ -250,7 +250,7 @@ describe("maintenance", () => {
     await fakeOutput("crane", digest + "\n");
     await run([
       snapshots(base),
-      { starts: ["snapshot", "import", image + "@" + digest, "--name", name], output: { digest, verified: true } },
+      { starts: ["snapshot", "import", image + "@" + digest, "--name", name], output: { digest: "sha256:" + "c".repeat(64), verified: true } },
       snapshots(base, snapshot("sn_new", name)),
       { starts: ["snapshot", "rm", "--yes", "sn_base"] },
     ], {}, ["image", "sync", "--image", image]);

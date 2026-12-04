@@ -12,9 +12,8 @@ async function syncAccountImage(instabox: Instabox, ref: string, pinned: string,
   const name = baseSnapshotName(ref, digest);
   if (!existing.some(snapshot => snapshot.name === name && snapshot.status === "ready")) {
     log("Importing " + name, prefix);
-    await instabox.call(["snapshot", "import", pinned, "--name", name, "--no-entrypoint", "--platform", "linux/amd64"], "snapshot import").then(result =>
-      z.object({ verified: z.literal(true), digest: z.literal(digest).optional() }).parse(result),
-    );
+    const result = await instabox.call(["snapshot", "import", pinned, "--name", name, "--no-entrypoint", "--platform", "linux/amd64"], "snapshot import");
+    z.object({ verified: z.literal(true) }).parse(result);
     log("Verified " + pinned, prefix);
   }
 
