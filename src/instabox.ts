@@ -104,7 +104,7 @@ export type Snapshot = z.infer<typeof snapshotSchema>;
 export class Instabox {
   readonly env: NodeJS.ProcessEnv;
 
-  constructor(readonly deadline: Deadline, readonly account: Account = { name: "default" }, baseEnv: NodeJS.ProcessEnv = process.env) {
+  constructor(readonly deadline: Deadline, readonly account: Account, baseEnv: NodeJS.ProcessEnv = process.env) {
     this.env = accountEnv(account, baseEnv);
   }
 

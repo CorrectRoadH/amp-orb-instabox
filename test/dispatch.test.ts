@@ -55,6 +55,7 @@ beforeEach(async () => {
     PATH: folder + delimiter + process.env.PATH,
     FAKE_LOG: join(folder, "calls.jsonl"),
     FAKE_STEPS: join(folder, "steps.json"),
+    AOI_ACCOUNTS: JSON.stringify([{ name: "default", apiKey: "ibk_test" }]),
     ORB_OPERATION: "spawn",
     ORB_ID: orbId,
     ORB_IMAGE: image,
@@ -376,7 +377,7 @@ describe("maintenance", () => {
       snapshots(base), list(),
       { starts: ["keys", "ls", "--org", "org_free"], exit: 3 },
     ];
-    const config = { INSTABOX_API_KEY: "ibk_test", AOI_TYPES: configuredSizes };
+    const config = { AOI_TYPES: configuredSizes };
     await script(steps);
     await expect(exec(executable, ["doctor", "--check-only"], { env: { ...env, ...config } }))
       .rejects.toMatchObject({ stderr: expect.stringContaining("AOI_AUTO_SUSPEND=30m") });
@@ -402,6 +403,16 @@ describe("multi-account and per-key proxy", () => {
     }
     return { child, logs };
   }
+
+  it("loads ./accounts.json automatically when AOI_ACCOUNTS is unset, and errors when missing", async () => {
+    const { AOI_ACCOUNTS: _unused, ...withoutAccounts } = env;
+    await expect(exec(executable, ["doctor", "--check-only"], { env: withoutAccounts, cwd: folder }))
+      .rejects.toMatchObject({ stderr: expect.stringContaining("accounts.json not found") });
+
+    await writeFile(join(folder, "accounts.json"), JSON.stringify([{ apiKey: "ibk_auto" }]));
+    await script([list()]);
+    await exec(executable, ["prune"], { env: withoutAccounts, cwd: folder });
+  });
 
   it("passes per-key proxy and autoSuspend from AOI_ACCOUNTS and fails over on free-plan limit", async () => {
     const accountsFile = join(folder, "accounts.json");
@@ -444,7 +455,7 @@ describe("multi-account and per-key proxy", () => {
         list("running"),
         ...prepare,
       ],
-    }, { INSTABOX_API_KEYS: "ibk_busy,ibk_free" });
+    }, { AOI_ACCOUNTS: JSON.stringify([{ apiKey: "ibk_busy" }, { apiKey: "ibk_free" }]) });
 
     expect(logs.ibk_busy).toHaveLength(2);
     expect(logs.ibk_free[0].httpsProxy).toBeUndefined();
@@ -452,15 +463,16 @@ describe("multi-account and per-key proxy", () => {
   });
 
   it("routes pause and delete to the account owning the sandbox", async () => {
+    const twoAccounts = JSON.stringify([{ apiKey: "ibk_one" }, { apiKey: "ibk_two" }]);
     await runMulti({
       ibk_one: [list()],
       ibk_two: [list("running"), { starts: ["suspend", "m_orb"] }],
-    }, { INSTABOX_API_KEYS: "ibk_one,ibk_two", ORB_OPERATION: "pause" });
+    }, { AOI_ACCOUNTS: twoAccounts, ORB_OPERATION: "pause" });
 
     await runMulti({
       ibk_one: [list()],
       ibk_two: [list("suspended"), { starts: ["rm", "--yes", "m_orb"] }],
-    }, { INSTABOX_API_KEYS: "ibk_one,ibk_two", ORB_OPERATION: "delete" });
+    }, { AOI_ACCOUNTS: twoAccounts, ORB_OPERATION: "delete" });
   });
 
   it("surfaces the normal limit error when every account is full", async () => {
@@ -469,8 +481,9 @@ describe("multi-account and per-key proxy", () => {
       ibk_one: [list(), snapshots(base), { starts: ["create"], exit: 75 }],
       ibk_two: [list(), snapshots(base), { starts: ["create"], exit: 75 }],
     }));
-    await expect(exec(executable, [], { env: { ...env, FAKE_ROUTES: routesFile, INSTABOX_API_KEYS: "ibk_one,ibk_two" } }))
-      .rejects.toMatchObject({ code: 75, stderr: expect.stringContaining("no capacity") });
+    await expect(exec(executable, [], {
+      env: { ...env, FAKE_ROUTES: routesFile, AOI_ACCOUNTS: JSON.stringify([{ apiKey: "ibk_one" }, { apiKey: "ibk_two" }]) },
+    })).rejects.toMatchObject({ code: 75, stderr: expect.stringContaining("no capacity") });
   });
 
   it("syncs base image across all accounts using inline AOI_ACCOUNTS JSON", async () => {

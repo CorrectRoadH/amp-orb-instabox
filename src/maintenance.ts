@@ -206,7 +206,6 @@ const guestCheck = [
 ].join(" && ");
 
 async function doctorAccount(account: Account, env: NodeJS.ProcessEnv, checkOnly: boolean, multi: boolean): Promise<void> {
-  if (!account.apiKey) throw new Error("INSTABOX_API_KEY is required");
   const prefix = multi ? "[" + account.name + "] " : "";
   if (multi && account.proxy) log("Proxy configured", prefix);
   const deadline = new Deadline(280_000);

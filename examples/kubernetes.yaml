@@ -20,11 +20,11 @@ spec:
           image: registry.example.com/amp-orb-instabox:0.1.0
           command: ["/app/dispatch.mjs", "image", "sync"]
           env:
-            - name: INSTABOX_API_KEY
+            - name: AOI_ACCOUNTS
               valueFrom:
                 secretKeyRef:
                   name: amp-orb-instabox
-                  key: INSTABOX_API_KEY
+                  key: AOI_ACCOUNTS
       containers:
         - name: provider
           image: registry.example.com/amp-orb-instabox:0.1.0

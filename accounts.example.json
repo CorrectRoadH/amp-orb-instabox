@@ -1,18 +1,6 @@
 [
   {
     "name": "account-1",
-    "apiKey": "ibk_replace_with_key_1",
-    "proxy": "http://user:pass@proxy1.example.com:8080",
-    "autoSuspend": "30m"
-  },
-  {
-    "name": "account-2",
-    "apiKey": "ibk_replace_with_key_2",
-    "proxy": "socks5://127.0.0.1:1081",
-    "autoSuspend": "30m"
-  },
-  {
-    "name": "account-3-no-proxy",
-    "apiKey": "ibk_replace_with_key_3"
+    "apiKey": "ibk_replace_with_your_key"
   }
 ]

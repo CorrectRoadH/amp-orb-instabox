@@ -36,10 +36,6 @@ interface HealthyClient {
 }
 
 async function lookupAcross(clients: Instabox[], name: string, id: string): Promise<{ box?: Box; client?: Instabox; healthy: HealthyClient[] }> {
-  if (clients.length === 1) {
-    const box = await lookup(clients[0], name, id);
-    return { box, client: box ? clients[0] : undefined, healthy: [{ client: clients[0], boxCount: 0 }] };
-  }
   const results = await Promise.allSettled(clients.map(client => client.boxes()));
   const healthy: HealthyClient[] = [];
   let found: { box: Box; client: Instabox } | undefined;
@@ -48,7 +44,9 @@ async function lookupAcross(clients: Instabox[], name: string, id: string): Prom
     const result = results[i];
     if (result.status === "rejected") {
       firstError ??= result.reason;
-      log("Skipping account " + clients[i].account.name + " during lookup: " + (result.reason instanceof Error ? result.reason.message : "unknown error"));
+      if (clients.length > 1) {
+        log("Skipping account " + clients[i].account.name + " during lookup: " + (result.reason instanceof Error ? result.reason.message : "unknown error"));
+      }
       continue;
     }
     const box = verifyBox(result.value, name, id);
@@ -90,7 +88,6 @@ async function createOnClient(
   orbId: string,
   size: Size,
   source: Snapshot,
-  multi: boolean,
   failedId?: string,
 ): Promise<void> {
   const locked = source.sizeLocked && source.defaultSpec;
@@ -101,7 +98,7 @@ async function createOnClient(
   const sizeFlags = source.sizeLocked ? [] : ["--vcpus", String(size.vcpus), "--mem-mib", String(size.memMiB)];
   const key = orbId + "-" + source.id + (failedId ? "-" + hash(failedId, 12) : "");
   const readyTimeout = Math.max(1, Math.floor(instabox.deadline.remaining(240_000) / 1000));
-  log("Creating " + name + " from " + source.name + (multi ? " on " + instabox.account.name : ""));
+  log("Creating " + name + " from " + source.name + " on " + instabox.account.name);
   try {
     await instabox.call([
       "create", "--name", name, "--snapshot", source.id, "--user", "user", ...sizeFlags,
@@ -120,46 +117,41 @@ async function createAcross(
   name: string,
   orbId: string,
   size: Size,
-  multi: boolean,
   failedId?: string,
 ): Promise<Instabox> {
   const imageRef = requireEnv(env, "ORB_IMAGE");
-  if (healthy.length === 1) {
-    const client = healthy[0].client;
-    const { source } = selectSource(await client.snapshots(), env, imageRef);
-    if (!source) throw new Error("No ready base snapshot for ORB_IMAGE. Run amp-orb-instabox image sync --image REF");
-    await createOnClient(client, env, name, orbId, size, source, multi, failedId);
-    return client;
-  }
-
   const results = await Promise.allSettled(healthy.map(entry => entry.client.snapshots()));
   const candidates: Array<{ client: Instabox; source: Snapshot; hasProjectSnapshot: boolean; boxCount: number }> = [];
+  let firstError: unknown;
   for (let i = 0; i < healthy.length; i++) {
     const result = results[i];
     if (result.status === "rejected") {
-      log("Skipping account " + healthy[i].client.account.name + " during snapshot lookup");
+      firstError ??= result.reason;
+      if (healthy.length > 1) log("Skipping account " + healthy[i].client.account.name + " during snapshot lookup");
       continue;
     }
     const { source, hasProjectSnapshot } = selectSource(result.value, env, imageRef);
     if (!source) {
-      log("Account " + healthy[i].client.account.name + " has no ready base snapshot for ORB_IMAGE");
+      if (healthy.length > 1) log("Account " + healthy[i].client.account.name + " has no ready base snapshot for ORB_IMAGE");
       continue;
     }
     candidates.push({ client: healthy[i].client, source, hasProjectSnapshot, boxCount: healthy[i].boxCount });
   }
   if (!candidates.length) {
+    if (firstError && healthy.length === 1) throw firstError;
     throw new Error("No ready base snapshot for ORB_IMAGE. Run amp-orb-instabox image sync --image REF");
   }
 
   candidates.sort((a, b) => Number(b.hasProjectSnapshot) - Number(a.hasProjectSnapshot) || a.boxCount - b.boxCount);
 
   let lastLimitError: unknown;
-  for (const candidate of candidates) {
+  for (let i = 0; i < candidates.length; i++) {
+    const candidate = candidates[i];
     try {
-      await createOnClient(candidate.client, env, name, orbId, size, candidate.source, multi, failedId);
+      await createOnClient(candidate.client, env, name, orbId, size, candidate.source, failedId);
       return candidate.client;
     } catch (error) {
-      if (error instanceof CommandError && error.limited) {
+      if (error instanceof CommandError && error.limited && i + 1 < candidates.length) {
         lastLimitError = error;
         log("Account " + candidate.client.account.name + " reached its limit (" + error.message + "), trying next account");
         continue;
@@ -175,7 +167,6 @@ async function spawn(clients: Instabox[], env: NodeJS.ProcessEnv, name: string, 
   const type = env.ORB_TYPE || "default";
   const sizes = types(env.AOI_TYPES);
   if (!Object.hasOwn(sizes, type)) throw new Error("Unknown ORB_TYPE " + type + ". Known types: " + Object.keys(sizes).join(", "));
-  const multi = clients.length > 1;
   const initial = await lookupAcross(clients, name, orbId);
   let box = initial.box;
   let active = initial.client;
@@ -187,7 +178,7 @@ async function spawn(clients: Instabox[], env: NodeJS.ProcessEnv, name: string, 
       if (created) throw new Error("Sandbox disappeared after create: " + name);
       created = true;
       const targets = active ? [{ client: active, boxCount: 0 }] : healthy;
-      active = await createAcross(targets, env, name, orbId, sizes[type], multi, failedId);
+      active = await createAcross(targets, env, name, orbId, sizes[type], failedId);
     } else if (box.state === "error") {
       if (created) throw new Error("New sandbox entered error state: " + name);
       log("Removing failed sandbox " + name);

@@ -4,6 +4,10 @@ services:
     image: amp-orb-instabox:local
     env_file:
       - .env
+    environment:
+      - AOI_ACCOUNTS=/app/accounts.json
+    volumes:
+      - ./accounts.json:/app/accounts.json:ro
     entrypoint: ["/app/dispatch.mjs", "image", "sync"]
     restart: "no"
 
@@ -12,6 +16,10 @@ services:
     image: amp-orb-instabox:local
     env_file:
       - .env
+    environment:
+      - AOI_ACCOUNTS=/app/accounts.json
+    volumes:
+      - ./accounts.json:/app/accounts.json:ro
     depends_on:
       image-sync:
         condition: service_completed_successfully
