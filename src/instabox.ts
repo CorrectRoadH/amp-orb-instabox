@@ -60,7 +60,8 @@ export async function command(
     const diagnostic = [error.stderr, error.stdout].join("\n");
     if (error.killed) throw new Error(label + " exceeded its deadline");
     if (error.code === "ENOENT") throw new Error(program + " was not found on PATH");
-    const limited = (exitCode === 75 && program === "instabox") || limitPattern.test(diagnostic);
+    const limited = (program === "instabox" && (exitCode === 75 || (args[0] === "create" && exitCode === 5)))
+      || limitPattern.test(diagnostic);
     throw new CommandError(
       label + (exitCode === 75 && program === "instabox" ? ": instabox has no capacity or reported a retryable server error" : " exited " + exitCode),
       exitCode,
@@ -87,6 +88,9 @@ const boxSchema = z.object({
   id: z.string().min(1),
   name: z.string(),
   state: z.string(),
+  operationId: z.string().nullish(),
+  runStartedAt: z.string().nullish(),
+  updatedAt: z.string().nullish(),
   metadata: z.record(z.string(), z.string()).optional(),
 });
 export type Box = z.infer<typeof boxSchema>;
@@ -95,14 +99,20 @@ const snapshotSchema = z.object({
   id: z.string().min(1),
   name: z.string(),
   status: z.string(),
-  createdAt: z.string(),
+  createdAt: z.string().nullish().transform(value => value ?? ""),
   sizeLocked: z.boolean().optional(),
   defaultSpec: sizeSchema.optional(),
 });
 export type Snapshot = z.infer<typeof snapshotSchema>;
 
+const dispatchUsageSchema = z.object({
+  org: z.object({ tier: z.string() }),
+  limits: z.object({ maxSnapshots: z.int().nonnegative() }).optional(),
+});
+
 export class Instabox {
   readonly env: NodeJS.ProcessEnv;
+  private usageRequest?: Promise<z.infer<typeof dispatchUsageSchema>>;
 
   constructor(readonly deadline: Deadline, readonly account: Account, baseEnv: NodeJS.ProcessEnv = process.env) {
     this.env = accountEnv(account, baseEnv);
@@ -114,6 +124,10 @@ export class Instabox {
       ? [...args, "--json"]
       : [...args.slice(0, separator), "--json", ...args.slice(separator)];
     return await command("instabox", flags, "instabox " + label, this.deadline.remaining(cap), "json", this.env);
+  }
+
+  usage(cap?: number) {
+    return this.usageRequest ??= this.call(["usage"], "usage", cap).then(result => dispatchUsageSchema.parse(result));
   }
 
   async boxes(): Promise<Box[]> {

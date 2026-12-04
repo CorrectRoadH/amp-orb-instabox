@@ -1,10 +1,21 @@
 import { randomUUID } from "node:crypto";
+import { hibernate, orbSnapshots, pauseMode, suspend } from "./hibernate.js";
 import { sendJobEvent, type JobProgress } from "./job-event.js";
 import { accountAutoSuspend, accounts, baseSnapshots, hash, orbPolicy, owner, projectStem, readyNewest, snapshotPrefix, types } from "./config.js";
 import { CommandError, Deadline, Instabox, type Box, type Size, type Snapshot } from "./instabox.js";
 
 const starting = new Set(["creating", "starting", "resuming"]);
 const settling = new Set([...starting, "suspending", "stopping"]);
+
+function isSettling(box: Box): boolean {
+  return Boolean(box.operationId) || settling.has(box.state);
+}
+
+async function removeOrbSnapshots(client: Instabox, name: string): Promise<number> {
+  const matching = orbSnapshots(await client.snapshots(), name);
+  for (const snapshot of matching) await client.removeSnapshot(snapshot.id);
+  return matching.length;
+}
 
 export function dispatchDeadline(operation: string, snapshotId?: string, now?: number): Deadline {
   return new Deadline(operation === "pause" && snapshotId ? 580_000 : 280_000, now);
@@ -34,7 +45,7 @@ async function lookup(instabox: Instabox, name: string, id: string): Promise<Box
 
 interface HealthyClient {
   client: Instabox;
-  boxCount: number;
+  boxes: Box[];
 }
 
 async function lookupAcross(clients: Instabox[], name: string, id: string): Promise<{ box?: Box; client?: Instabox; healthy: HealthyClient[] }> {
@@ -52,7 +63,7 @@ async function lookupAcross(clients: Instabox[], name: string, id: string): Prom
       continue;
     }
     const box = verifyBox(result.value, name, id);
-    healthy.push({ client: clients[i], boxCount: result.value.length });
+    healthy.push({ client: clients[i], boxes: result.value });
     if (box && !found) found = { box, client: clients[i] };
   }
   if (!healthy.length && firstError) throw firstError;
@@ -61,13 +72,13 @@ async function lookupAcross(clients: Instabox[], name: string, id: string): Prom
 
 async function settle(instabox: Instabox, box: Box, name: string, orbId: string): Promise<Box | undefined> {
   log("Waiting for " + name + " (" + box.state + ")");
-  if (starting.has(box.state)) {
+  if (!box.operationId && starting.has(box.state)) {
     try {
       await instabox.call(["wait", box.id], "wait");
     } catch (error) {
       if (!(error instanceof CommandError)) throw error;
       const current = await lookup(instabox, name, orbId);
-      if (!current || current.state !== box.state) return current;
+      if (!current || current.state !== box.state || current.operationId) return current;
       throw error;
     }
   } else {
@@ -100,7 +111,7 @@ async function createOnClient(
   const sizeFlags = source.sizeLocked ? [] : ["--vcpus", String(size.vcpus), "--mem-mib", String(size.memMiB)];
   const key = orbId + "-" + source.id + (failedId ? "-" + hash(failedId, 12) : "");
   const create = (idempotencyKey: string) => {
-    const readyTimeout = Math.max(1, Math.floor(instabox.deadline.remaining(240_000) / 1000));
+    const readyTimeout = Math.max(1, Math.floor((instabox.deadline.remaining(260_000) - 20_000) / 1000));
     return instabox.call([
       "create", "--name", name, "--snapshot", source.id, "--user", "user", ...sizeFlags,
       "--auto-suspend", accountAutoSuspend(instabox.account, env), "--meta", "managed-by=" + owner,
@@ -120,6 +131,45 @@ async function createOnClient(
   }
 }
 
+type CreatePath = "restored" | "created_project" | "created_base";
+
+interface CreateCandidate extends HealthyClient {
+  source: Snapshot;
+  path: CreatePath;
+}
+
+function isLimit(error: unknown): error is CommandError {
+  return error instanceof CommandError && error.limited;
+}
+
+function stillCreating(error: unknown): boolean {
+  if (!(error instanceof CommandError) || error.exitCode !== 6) return false;
+  // The CLI may send the JSON to stdout or stderr.
+  return /"createRunning"\s*:\s*true\b/.test(error.diagnostic);
+}
+
+async function idleOrbs(candidates: CreateCandidate[], name: string) {
+  const eligible: { candidate: CreateCandidate; box: Box }[] = [];
+  for (const candidate of candidates) {
+    const { client } = candidate;
+    try {
+      if (await pauseMode(client) !== "hibernate") continue;
+      candidate.boxes = await client.boxes();
+    } catch (error) {
+      log("Could not inspect " + client.account.name + " for eviction: " + (error instanceof Error ? error.message : "unknown error"));
+      continue;
+    }
+    for (const box of candidate.boxes) {
+      if (box.name !== name && box.metadata?.["managed-by"] === owner &&
+          (box.state === "suspended" || box.state === "stopped") && !box.operationId) {
+        eligible.push({ candidate, box });
+      }
+    }
+  }
+  const time = (box: Box) => Date.parse(box.updatedAt ?? "") || Infinity;
+  return eligible.sort((a, b) => time(a.box) - time(b.box) || a.box.name.localeCompare(b.box.name));
+}
+
 async function createAcross(
   healthy: HealthyClient[],
   env: NodeJS.ProcessEnv,
@@ -129,49 +179,83 @@ async function createAcross(
   progress: JobProgress,
   failedId?: string,
 ): Promise<Instabox> {
-  const imageRef = requireEnv(env, "ORB_IMAGE");
   const results = await Promise.allSettled(healthy.map(entry => entry.client.snapshots()));
-  const candidates: Array<{ client: Instabox; source: Snapshot; hasProjectSnapshot: boolean; boxCount: number }> = [];
+  const restores: CreateCandidate[] = [];
+  const candidates: CreateCandidate[] = [];
   let firstError: unknown;
-  for (let i = 0; i < healthy.length; i++) {
-    const result = results[i];
+  for (const [i, result] of results.entries()) {
+    const entry = healthy[i];
     if (result.status === "rejected") {
       firstError ??= result.reason;
-      if (healthy.length > 1) log("Skipping account " + healthy[i].client.account.name + " during snapshot lookup");
+      if (healthy.length > 1) log("Skipping account " + entry.client.account.name + " during snapshot lookup");
       continue;
     }
-    const { source, hasProjectSnapshot } = selectSource(result.value, env, imageRef);
-    if (!source) {
-      if (healthy.length > 1) log("Account " + healthy[i].client.account.name + " has no ready base snapshot for ORB_IMAGE");
+    const restore = readyNewest(orbSnapshots(result.value, name));
+    if (restore) {
+      restores.push({ ...entry, source: restore, path: "restored" });
       continue;
     }
-    candidates.push({ client: healthy[i].client, source, hasProjectSnapshot, boxCount: healthy[i].boxCount });
+    const { source, hasProjectSnapshot } = selectSource(result.value, env, env.ORB_IMAGE ?? "");
+    if (source) candidates.push({ ...entry, source, path: hasProjectSnapshot ? "created_project" : "created_base" });
+  }
+
+  if (restores.length) {
+    restores.sort((a, b) => Date.parse(b.source.createdAt) - Date.parse(a.source.createdAt) ||
+      b.source.name.localeCompare(a.source.name));
+    candidates.splice(0, candidates.length, restores[0]);
+  } else {
+    requireEnv(env, "ORB_IMAGE");
+    candidates.sort((a, b) => Number(b.path === "created_project") - Number(a.path === "created_project") ||
+      a.boxes.length - b.boxes.length);
   }
   if (!candidates.length) {
     if (firstError && healthy.length === 1) throw firstError;
     throw new Error("No ready base snapshot for ORB_IMAGE. Run amp-orb-instabox image sync --image REF");
   }
 
-  candidates.sort((a, b) => Number(b.hasProjectSnapshot) - Number(a.hasProjectSnapshot) || a.boxCount - b.boxCount);
-
-  let lastLimitError: unknown;
-  for (let i = 0; i < candidates.length; i++) {
-    const candidate = candidates[i];
+  const create = async ({ client, source, path }: CreateCandidate) => {
     try {
-      await createOnClient(candidate.client, env, name, orbId, size, candidate.source, failedId);
-      progress.account = candidate.client.account.name;
-      progress.path = candidate.hasProjectSnapshot ? "created_project" : "created_base";
-      return candidate.client;
+      await createOnClient(client, env, name, orbId, size, source, failedId);
     } catch (error) {
-      if (error instanceof CommandError && error.limited && i + 1 < candidates.length) {
-        lastLimitError = error;
-        log("Account " + candidate.client.account.name + " reached its limit (" + error.message + "), trying next account");
-        continue;
-      }
-      throw error;
+      if (path !== "restored" || !stillCreating(error)) throw error;
+      progress.account = client.account.name;
+      progress.path = path;
+      throw new Error("Restoring hibernated orb " + name + " on " + client.account.name + "; it is still copying, retry to continue");
+    }
+    progress.account = client.account.name;
+    progress.path = path;
+    return client;
+  };
+
+  let lastLimit: CommandError | undefined;
+  for (const candidate of candidates) {
+    try {
+      return await create(candidate);
+    } catch (error) {
+      if (!isLimit(error)) throw error;
+      lastLimit = error;
+      log("Account " + candidate.client.account.name + " reached its limit (" + error.message + ")");
     }
   }
-  throw lastLimitError;
+
+  const [oldest] = await idleOrbs(candidates, name);
+  if (oldest) {
+    const { candidate, box } = oldest;
+    log("Evicting idle orb " + box.name + " from " + candidate.client.account.name);
+    if (await hibernate(candidate.client, box, name) === "hibernated") {
+      try {
+        return await create(candidate);
+      } catch (error) {
+        if (!isLimit(error)) throw error;
+        lastLimit = error;
+        candidate.boxes = candidate.boxes.filter(box => box !== oldest.box);
+      }
+    }
+  }
+  const occupied = candidates.map(({ client, boxes }) =>
+    client.account.name + ": " + (boxes.map(box => box.name).join(", ") || "(none)")).join("; ");
+  throw new CommandError((lastLimit?.message ?? "Instabox limit reached") + ". Sandboxes by account: " + occupied,
+    lastLimit?.exitCode ?? 5, false, "", true);
 }
 
 async function spawn(clients: Instabox[], env: NodeJS.ProcessEnv, name: string, orbId: string, progress: JobProgress): Promise<void> {
@@ -183,15 +267,18 @@ async function spawn(clients: Instabox[], env: NodeJS.ProcessEnv, name: string, 
   let box = initial.box;
   let active = initial.client;
   if (active) progress.account = active.account.name;
-  const healthy = initial.healthy;
   let failedId: string | undefined;
   let created = false;
-  while (box?.state !== "running") {
+  let waitedForOperation = false;
+  while (!box || box.state !== "running" || isSettling(box)) {
     if (!box) {
       if (created) throw new Error("Sandbox disappeared after create: " + name);
       created = true;
-      const targets = active ? [{ client: active, boxCount: 0 }] : healthy;
-      active = await createAcross(targets, env, name, orbId, sizes[type], progress, failedId);
+      active = await createAcross(initial.healthy, env, name, orbId, sizes[type], progress, failedId);
+    } else if (isSettling(box)) {
+      waitedForOperation ||= Boolean(box.operationId);
+      box = await settle(active!, box, name, orbId);
+      continue;
     } else if (box.state === "error") {
       if (created) throw new Error("New sandbox entered error state: " + name);
       log("Removing failed sandbox " + name);
@@ -202,15 +289,15 @@ async function spawn(clients: Instabox[], env: NodeJS.ProcessEnv, name: string, 
       if (!created) progress.path = action === "resume" ? "resumed" : "started";
       log(action + " " + name);
       await active!.call([action, box.id, "--no-vault"], action);
-    } else if (settling.has(box.state)) {
-      box = await settle(active!, box, name, orbId);
-      continue;
     } else {
       throw new Error("Unsupported sandbox state: " + box.state);
     }
     box = await lookup(active!, name, orbId);
   }
 
+  if (progress.path === "restored" || (waitedForOperation && progress.path === "none")) {
+    if (await removeOrbSnapshots(active!, name)) progress.path = "restored";
+  }
   if (progress.path === "none") progress.path = "running";
   log("Preparing " + name);
   await active!.exec(box.id, 'test "$(id -un)" = user && sudo -n hostname localhost && sudo -n mkdir -p /home/user && sudo -n chown user /home/user && test -w /home/user');
@@ -286,23 +373,17 @@ async function dispatchOperation(op: string, env: NodeJS.ProcessEnv, progress: J
   const clients = accounts(env).map(account => new Instabox(deadline, account, env));
   if (op === "spawn") return spawn(clients, env, name, orbId, progress);
 
+  if (op === "delete") {
+    await deleteAcross(clients, name, orbId, progress);
+    return;
+  }
+
   const located = await lookupAcross(clients, name, orbId);
   let box = located.box;
   const instabox = located.client;
   if (instabox) progress.account = instabox.account.name;
-  if (op === "delete") {
-    if (box && instabox) {
-      progress.path = "deleted";
-      log("Deleting " + name);
-      await instabox.removeBox(box.id);
-    } else {
-      progress.path = "missing";
-    }
-    return;
-  }
-
   if (!box || !instabox) return;
-  while (box && settling.has(box.state)) box = await settle(instabox, box, name, orbId);
+  while (box && isSettling(box)) box = await settle(instabox, box, name, orbId);
   if (!box) return;
   if (!["running", "suspended", "stopped"].includes(box.state)) {
     throw new Error("Cannot pause sandbox in state: " + box.state);
@@ -315,12 +396,42 @@ async function dispatchOperation(op: string, env: NodeJS.ProcessEnv, progress: J
       box = { ...box, state: "running" };
     }
     await save(instabox, box, env.ORB_SNAPSHOT_ID, progress);
+  } else {
+    const mode = await pauseMode(instabox).catch((error: unknown) => {
+      log("Could not determine pause mode for " + instabox.account.name + ": " +
+        (error instanceof Error ? error.message : "unknown error"));
+      return "suspend";
+    });
+    if (mode === "hibernate") {
+      progress.path = await hibernate(instabox, box);
+      return;
+    }
   }
   if (box.state === "running") {
     if (!env.ORB_SNAPSHOT_ID) progress.path = "suspended";
-    log("Suspending " + name);
-    await instabox.call(["suspend", box.id], "suspend");
+    await suspend(instabox, box);
   } else if (!env.ORB_SNAPSHOT_ID) {
     progress.path = "already_paused";
   }
+}
+
+async function deleteAcross(clients: Instabox[], name: string, orbId: string, progress: JobProgress): Promise<void> {
+  const results = await Promise.allSettled(clients.map(async client => {
+    const box = await lookup(client, name, orbId);
+    if (box) {
+      log("Deleting " + name + " on " + client.account.name);
+      await client.removeBox(box.id);
+    }
+    const removedSnapshots = await removeOrbSnapshots(client, name);
+    return box || removedSnapshots ? client.account.name : undefined;
+  }));
+  progress.path = "missing";
+  for (const result of results) {
+    if (result.status === "fulfilled" && result.value !== undefined) {
+      if (progress.path === "missing") progress.account = result.value;
+      progress.path = "deleted";
+    }
+  }
+  const failure = results.find(result => result.status === "rejected");
+  if (failure) throw failure.reason;
 }

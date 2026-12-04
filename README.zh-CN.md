@@ -4,7 +4,7 @@
 
 在 [Instabox](https://instabox.sh) Linux/amd64 沙箱上运行 [Amp 自托管 Orbs](https://ampcode.com/docs/orbs/self-hosted)。
 
-- **保留内存与磁盘的暂停/恢复**：通过 Instabox 挂起（suspend）保留进程内存与文件系统，恢复时秒级续跑。
+- **暂停与恢复**：挂起（suspend）保留内存和磁盘。休眠（hibernate）将磁盘保存为 Instabox 快照并释放沙箱名额。
 - **项目快照（Project Snapshots）**：支持将 Amp 项目快照保存为 Instabox 快照，新建 Orb 时直接基于快照启动。
 - **原生多账户**：统一使用 `accounts.json` 数组，1 个账号（付费）或多个账号（免费/付费/混用，可选独立代理）完全同一套写法。
 - **无本地状态**：所有状态保存在你的 Instabox 工作区中，无需额外数据库。
@@ -13,9 +13,10 @@
 
 你的电脑（或 Docker 容器）只运行一个轻量级的 **provider 守护进程**（`amp orb provider`），负责接收 Amp 下发的 `spawn` / `pause` / `delete` 指令并调用 Instabox CLI。真正的编码沙箱运行在 **Instabox 云端**，不占用你本机的容器资源。
 
-Instabox 中会自动维护两类快照：
+Instabox 中会自动维护三类快照：
 - **基础镜像快照（`aoi-img-*`）**：由 `image sync` 从 Amp 容器镜像同步生成，作为新建 Orb 的启动底包。
 - **项目快照（`aoi-snap-*`）**：在 Amp 触发 `pause` 并要求保存快照时自动生成，同一项目下次新建 Orb 时直接复用。
+- **Orb 休眠快照（`aoi-orb-*`）**：按 Orb 保存，并在原账号恢复。
 
 ---
 
@@ -63,7 +64,7 @@ cp accounts.example.json accounts.json
 AMP_ORB_PROVIDER_TOKEN=aop_live_...
 ```
 
-填写 `accounts.json`（单账号写 1 项即可；`name`、`proxy`、`autoSuspend` 均为可选）：
+填写 `accounts.json`（单账号写 1 项即可；`name`、`proxy`、`autoSuspend`、`pause` 均为可选）：
 
 ```json
 [
@@ -182,11 +183,17 @@ amp orb provider "$PWD/dist/amp-orb-instabox.mjs"
 ### 多账号如何调度
 
 - **付费账号（`accounts.json` 只写 1 项）**：单个付费 Key 即可同时开多个 Orb，无需配置代理。
-- **多账号（付费、免费或混用）**：新建 Orb 时，会优先选择已有对应项目快照（`ORB_SNAPSHOT_ID`）的账号，其次选择当前沙箱数最少的账号；当某个账号触发正常平台限制（例如 Free 套餐单实例上限、配额满、`no_capacity`）时，顺延尝试下一个账号；全部账号都受限时正常返回限制错误。
+- **多账号（付费、免费或混用）**：新建 Orb 时，会优先选择已有对应项目快照（`ORB_SNAPSHOT_ID`）的账号，其次选择当前沙箱数最少的账号；当某个账号触发正常平台限制（例如 Free 套餐单实例上限、配额满、`no_capacity`）时，顺延尝试下一个账号；所有候选账号都受限时，会尝试休眠启用了休眠模式的账号上最早进入空闲状态的合格 Orb，然后在该账号重试一次。
 - **已有 Orb（恢复 / `pause` / `delete`）**：自动路由回创建该沙箱的那个账号（并使用该账号对应的代理）。
 - **运维命令**：`image sync`、`doctor`、`prune` 都会自动遍历 `accounts.json` 中的所有账号。
 
 > **说明：** 项目快照保存在创建它的那个 Instabox 工作区中；如果该账号满额顺延到其他账号，会退回从基础镜像快照冷启动。
+
+### 账号暂停模式
+
+在 `accounts.json` 中将 `pause` 设为 `auto`、`suspend` 或 `hibernate`。默认的 `auto` 在 Free 账号上休眠，在其他套餐上挂起。Amp 要求保存项目快照时，所有账号都先保存快照，再挂起沙箱。
+
+休眠保存根磁盘和 `/data`，运行中的进程会结束。实测在原账号恢复约需 10 分钟，因此首次 `spawn` 可能超时，而 Instabox 仍会继续复制。程序给镜像同步预留一个快照名额。名额不足时，可能删除其他休眠 Orb 最旧的就绪快照，该 Orb 下次将从项目或基础快照启动。若休眠未能取得就绪快照，程序会保留沙箱并回退到挂起。
 
 ### Instabox Free 免费套餐说明
 
@@ -214,7 +221,7 @@ AOI_TYPES=/app/types.free.json
 | 变量名 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `AMP_ORB_PROVIDER_TOKEN` | 是 | — | Amp 控制台 **Settings → Orbs** 生成的 Provider Token。每个 Token 只运行一个进程。 |
-| `AOI_ACCOUNTS` | 否 | `./accounts.json` | Instabox 账号 JSON 文件路径（见 [`accounts.example.json`](accounts.example.json)）或内联 JSON 数组，每项支持 `{ name?, apiKey, proxy?, autoSuspend? }`。 |
+| `AOI_ACCOUNTS` | 否 | `./accounts.json` | Instabox 账号 JSON 文件路径（见 [`accounts.example.json`](accounts.example.json)）或内联 JSON 数组，每项支持 `{ name?, apiKey, proxy?, autoSuspend?, pause? }`。 |
 | `AOI_TYPES` | 否 | 内置 [`types.json`](types.json) | `ORB_TYPE` → `{ vcpus, memMiB }` 规格映射 JSON 文件路径。必须包含 `default` 项，且所有规格须在套餐允许范围内。Free 套餐请用 [`types.free.json`](types.free.json)。 |
 | `AOI_AUTO_SUSPEND` | 否 | `0` | 默认空闲自动挂起时长（`0` 表示由 Amp 控制暂停），可在 `accounts.json` 中按账号覆盖。**Free 套餐必须设为 `30m`。** |
 | `AOI_SECRETS` | 否 | `none` | 注入到运行中 Orb 沙箱**内部**的 Instabox 组织 Secrets（`none`、`all` 或 `NAME1,NAME2`）。默认 `none` 以避免把个人密钥带入沙箱（Git 凭证由 Amp 自行注入）。 |

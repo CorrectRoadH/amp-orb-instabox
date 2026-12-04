@@ -4,7 +4,7 @@
 
 Run [Amp self-hosted orbs](https://ampcode.com/docs/orbs/self-hosted) on [Instabox](https://instabox.sh) Linux/amd64 sandboxes.
 
-- **Pause & resume with memory and disk**: Instabox suspension preserves both RAM and filesystem state across Amp orb pauses.
+- **Pause and restore**: Suspend preserves memory and disk. Hibernate keeps the disks in an Instabox snapshot and frees the sandbox slot.
 - **Project snapshots**: Amp project snapshots are saved as Instabox snapshots so new orbs start warm.
 - **Multi-account native**: Configure 1 account (e.g. a paid workspace) or multiple accounts (e.g. multiple free or paid workspaces, with optional per-key proxy) using the exact same `accounts.json` format.
 - **Stateless provider**: All state lives in your Instabox workspace(s)—no local database required.
@@ -13,9 +13,10 @@ Run [Amp self-hosted orbs](https://ampcode.com/docs/orbs/self-hosted) on [Instab
 
 Your machine (or Docker container) only runs a lightweight **provider daemon** (`amp orb provider`), which listens to Amp for `spawn`, `pause`, and `delete` jobs and calls the Instabox CLI. The actual coding sandboxes run **in the cloud on Instabox**, not on your machine.
 
-Two kinds of snapshots are managed in Instabox:
+The provider uses three kinds of Instabox snapshots.
 - **Base image snapshots (`aoi-img-*`)**: Built/imported by `image sync` from Amp's OCI image; used as the starting image for new orbs.
 - **Project snapshots (`aoi-snap-*`)**: Saved automatically during `pause` when Amp requests a project snapshot; reused when spawning new orbs for the same project.
+- **Hibernated orb snapshots (`aoi-orb-*`)**: Saved per orb and restored on the same account.
 
 ---
 
@@ -63,7 +64,7 @@ Fill in `.env`:
 AMP_ORB_PROVIDER_TOKEN=aop_live_...
 ```
 
-Fill in `accounts.json` (single account or multiple accounts—same format; `name`, `proxy`, and `autoSuspend` are all optional):
+Fill in `accounts.json` (single account or multiple accounts—same format; `name`, `proxy`, `autoSuspend`, and `pause` are optional):
 
 ```json
 [
@@ -182,11 +183,17 @@ amp orb provider "$PWD/dist/amp-orb-instabox.mjs"
 ### How Multi-Account Scheduling Works
 
 - **Paid account (1 entry in `accounts.json`)**: A single paid key can run multiple concurrent orbs; no proxy required.
-- **Multiple accounts (paid, free, or mixed)**: When creating a new orb, the provider prefers accounts that already hold the project snapshot (`ORB_SNAPSHOT_ID`), then picks the account with the fewest existing sandboxes. If an account hits a normal platform limit (e.g. Free plan's 1-instance limit, quota exceeded, or `no_capacity`), it moves on to the next account. If all accounts are at their limit, the normal limit error is returned.
+- **Multiple accounts (paid, free, or mixed)**: When creating a new orb, the provider prefers accounts that already hold the project snapshot (`ORB_SNAPSHOT_ID`), then picks the account with the fewest existing sandboxes. If an account hits a normal platform limit (e.g. Free plan's 1-instance limit, quota exceeded, or `no_capacity`), it moves on to the next account. If every candidate is at its limit, the provider tries to hibernate the oldest eligible idle orb on a hibernate account and retries that account once.
 - **Existing orbs (`spawn` resume, `pause`, `delete`)**: Automatically routed back to the exact account (and proxy) that owns the sandbox.
 - **Maintenance commands**: `image sync`, `doctor`, and `prune` run across every account in `accounts.json`.
 
 > **Note:** Project snapshots belong to the Instabox workspace where they were saved. If that account is full when spawning a new orb, another account starts from its base snapshot instead.
+
+### Account pause mode
+
+Set `pause` in `accounts.json` to `auto`, `suspend`, or `hibernate`. The default, `auto`, hibernates on Free accounts and suspends on other plans. When Amp requests a project snapshot, the provider saves it and suspends the sandbox on every plan.
+
+Hibernation saves the root disk and `/data` and ends running processes. Restore on the same account took about 10 minutes in testing, so the first spawn may time out while Instabox continues copying. The provider reserves one snapshot slot for image sync. When space runs low, it can drop the oldest ready snapshot of another hibernated orb. That orb then starts from its project or base snapshot. If a hibernation cannot obtain a ready snapshot, the provider keeps the sandbox and falls back to suspend.
 
 ### Instabox Free Plan Notes
 
@@ -214,7 +221,7 @@ AOI_TYPES=/app/types.free.json
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
 | `AMP_ORB_PROVIDER_TOKEN` | Yes | — | Provider token from Amp (**Settings → Orbs**). Keep one provider process per token. |
-| `AOI_ACCOUNTS` | No | `./accounts.json` | Path to the Instabox accounts JSON file (see [`accounts.example.json`](accounts.example.json)) or an inline JSON array of `{ name?, apiKey, proxy?, autoSuspend? }`. |
+| `AOI_ACCOUNTS` | No | `./accounts.json` | Path to the Instabox accounts JSON file (see [`accounts.example.json`](accounts.example.json)) or an inline JSON array of `{ name?, apiKey, proxy?, autoSuspend?, pause? }`. |
 | `AOI_TYPES` | No | Built-in [`types.json`](types.json) | Path to a JSON map of `ORB_TYPE` → `{ vcpus, memMiB }`. Must include a `default` entry and only sizes allowed by your plan. Use [`types.free.json`](types.free.json) for Free. |
 | `AOI_AUTO_SUSPEND` | No | `0` | Default Instabox idle auto-suspend duration (`0` lets Amp control pauses). Can be overridden per account in `accounts.json`. **Must be `30m` on the Free plan.** |
 | `AOI_SECRETS` | No | `none` | Instabox org Secrets injected *inside* orb sandboxes (`none`, `all`, or `NAME1,NAME2`). Kept `none` by default so personal secrets stay out of orbs (Amp supplies Git credentials itself). |

@@ -11,7 +11,7 @@ function url(server: Server): string {
   return "http://127.0.0.1:" + addr.port;
 }
 
-const tmp = "/tmp/agent-runs/amp-orb-instabox/impl-metrics";
+const tmp = "/tmp/agent-runs/amp-orb-instabox/impl-hibernate";
 
 it("collects managed inventory and caches each account tier across failure and recovery", async () => {
   await mkdir(tmp, { recursive: true });
@@ -26,6 +26,7 @@ it("collects managed inventory and caches each account tier across failure and r
     { id: "1", name: baseName(defaultImage), status: "ready", createdAt: "2020-01-01T00:00:00Z" },
     { id: "2", name: "aoi-snap-project", status: "creating", createdAt: "2020-01-01T00:00:00Z" },
     { id: "3", name: "other", status: "ready", createdAt: "2020-01-01T00:00:00Z" },
+    { id: "4", name: "aoi-orb-amp-4-1767225600", status: "ready", createdAt: "2026-01-01T00:00:00Z" },
   ] };
   const usage = { starts: ["usage"], output: { org: { tier: "free" } } };
   const now = performance.now.bind(performance);
@@ -58,7 +59,7 @@ it("collects managed inventory and caches each account tier across failure and r
     for (const [state, count] of Object.entries({ running: 1, creating: 1, suspended: 0, stopped: 0, error: 0 })) {
       expect(first).toContain(`aoi_sandboxes{account="free-1",state="${state}"} ${count}`);
     }
-    for (const [kind, status] of Object.entries({ base: "ready", project: "creating", other: "ready" })) {
+    for (const [kind, status] of Object.entries({ base: "ready", project: "creating", orb: "ready", other: "ready" })) {
       expect(first).toContain(`aoi_snapshots{account="free-1",kind="${kind}",status="${status}"} 1`);
     }
     expect(first).toMatch(/aoi_base_snapshot_age_seconds\{account="free-1"\} [1-9]/);
@@ -121,16 +122,21 @@ it("isolates the event listener and renders validated counters and buckets", asy
     expect((await fetch(events + "/events", { method: "POST", body: "{" })).status).toBe(400);
     expect((await post(events, event)).status).toBe(204);
     expect((await post(events, { ...event, durationSeconds: 4 })).status).toBe(204);
+    expect((await post(events, { ...event, path: "restored" })).status).toBe(204);
+    expect((await post(events, { ...event, operation: "pause", path: "hibernated" })).status).toBe(204);
+    expect((await post(events, { ...event, path: "hibernated" })).status).toBe(400);
     const response = await fetch(scrape + "/metrics");
     expect(response.headers.get("content-type")).toContain("version=0.0.4");
     const body = await response.text();
     expect(body).toContain('aoi_jobs_total{operation="spawn",outcome="success",account="free-1",path="created_base"} 2');
+    expect(body).toContain('aoi_jobs_total{operation="spawn",outcome="success",account="free-1",path="restored"} 1');
+    expect(body).toContain('aoi_jobs_total{operation="pause",outcome="success",account="free-1",path="hibernated"} 1');
     expect(body).toContain('aoi_job_duration_seconds_bucket{operation="spawn",outcome="success",le="1"} 0');
-    expect(body).toContain('aoi_job_duration_seconds_bucket{operation="spawn",outcome="success",le="5"} 2');
-    expect(body).toContain('aoi_job_duration_seconds_bucket{operation="spawn",outcome="success",le="+Inf"} 2');
-    expect(body).toContain('aoi_job_duration_seconds_sum{operation="spawn",outcome="success"} 9');
-    expect(body).toContain('aoi_job_duration_seconds_count{operation="spawn",outcome="success"} 2');
-    expect(body).toContain("aoi_events_rejected_total 3");
+    expect(body).toContain('aoi_job_duration_seconds_bucket{operation="spawn",outcome="success",le="5"} 3');
+    expect(body).toContain('aoi_job_duration_seconds_bucket{operation="spawn",outcome="success",le="+Inf"} 3');
+    expect(body).toContain('aoi_job_duration_seconds_sum{operation="spawn",outcome="success"} 14');
+    expect(body).toContain('aoi_job_duration_seconds_count{operation="spawn",outcome="success"} 3');
+    expect(body).toContain("aoi_events_rejected_total 4");
   } finally {
     await service.close();
     await rm(folder, { recursive: true, force: true });

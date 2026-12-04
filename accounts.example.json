@@ -1,6 +1,7 @@
 [
   {
     "name": "account-1",
-    "apiKey": "ibk_replace_with_your_key"
+    "apiKey": "ibk_replace_with_your_key",
+    "pause": "auto"
   }
 ]

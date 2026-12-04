@@ -116,9 +116,9 @@ export class Metrics {
       }
       for (const [state, count] of states) add("aoi_sandboxes", count, { account, state });
       add("aoi_sandboxes_unmanaged", unmanaged, { account });
-      const kinds = { base: new Map<string, number>(), project: new Map<string, number>(), other: new Map<string, number>() };
+      const kinds = { base: new Map<string, number>(), project: new Map<string, number>(), orb: new Map<string, number>(), other: new Map<string, number>() };
       for (const snapshot of entry.inventory.snapshots) {
-        const kind = snapshot.name.startsWith("aoi-img-") ? "base" : snapshot.name.startsWith("aoi-snap-") ? "project" : "other";
+        const kind = snapshot.name.startsWith("aoi-img-") ? "base" : snapshot.name.startsWith("aoi-snap-") ? "project" : snapshot.name.startsWith("aoi-orb-") ? "orb" : "other";
         increment(kinds[kind], snapshot.status);
       }
       for (const [kind, statuses] of Object.entries(kinds)) {

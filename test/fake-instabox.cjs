@@ -33,6 +33,7 @@ if (!step || !step.starts.every((arg, position) => args[position] === arg) ||
   process.stderr.write("Unexpected fake instabox call for " + key + ": " + JSON.stringify(args) + "\n");
   process.exit(97);
 }
+if (step.advanceClock) appendFileSync(process.env.FAKE_LOG + ".advance", "");
 if (step.hang) {
   setInterval(() => {}, 10_000);
 } else {

@@ -4,8 +4,8 @@ import { z } from "zod";
 
 export const jobOperation = z.enum(["spawn", "pause", "delete"]);
 const paths = {
-  spawn: ["running", "resumed", "started", "created_project", "created_base", "none"],
-  pause: ["suspended", "snapshot_saved", "already_paused", "stopped", "none"],
+  spawn: ["running", "resumed", "started", "created_project", "created_base", "restored", "none"],
+  pause: ["suspended", "snapshot_saved", "already_paused", "stopped", "hibernated", "none"],
   delete: ["deleted", "missing", "none"],
 };
 
@@ -16,7 +16,7 @@ export const jobEvent = z.strictObject({
   account: z.string(),
   path: z.enum([
     "running", "resumed", "started", "created_project", "created_base", "suspended",
-    "snapshot_saved", "already_paused", "stopped", "deleted", "missing", "none",
+    "snapshot_saved", "already_paused", "stopped", "hibernated", "restored", "deleted", "missing", "none",
   ]),
 }).refine(event => paths[event.operation].includes(event.path), { path: ["path"] });
 

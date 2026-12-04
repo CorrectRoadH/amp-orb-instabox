@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { accountAutoSuspend, accounts, baseSnapshotName, baseSnapshots, defaultImage, missingAmpDomains, orbPolicy, owner, projectStem, readyNewest, snapshotPrefix, types, type Account } from "./config.js";
+import { accountAutoSuspend, accounts, baseSnapshotName, baseSnapshots, defaultImage, missingAmpDomains, orbPolicy, orbSnapshotOwner, owner, projectStem, readyNewest, snapshotPrefix, types, type Account } from "./config.js";
 import { command, CommandError, Deadline, Instabox, sizeSchema } from "./instabox.js";
 
 function log(message: string, prefix = ""): void {
@@ -76,16 +76,25 @@ export async function prune(projects: string[], env: NodeJS.ProcessEnv = process
   for (const account of accountList) {
     const prefix = multi ? "[" + account.name + "] " : "";
     const instabox = new Instabox(deadline, account, env);
-    if (projects.length) {
+    const boxes = await instabox.boxes();
+    const running = new Map(boxes.filter(box => box.state === "running" &&
+      box.metadata?.["managed-by"] === owner && !box.operationId && box.runStartedAt)
+      .map(box => [box.name, Date.parse(box.runStartedAt ?? "")]));
+    if (projects.length || running.size) {
       for (const snapshot of await instabox.snapshots()) {
         const stem = projectStem(snapshot.name);
-        if (stem && !live.has(stem) && snapshot.status === "ready") {
+        const orb = orbSnapshotOwner(snapshot.name);
+        const started = orb ? running.get(orb) : undefined;
+        if (started !== undefined && Date.parse(snapshot.createdAt) < started) {
+          log("Removing restored orb snapshot " + snapshot.name, prefix);
+          await instabox.removeSnapshot(snapshot.id);
+        } else if (projects.length && stem && !live.has(stem) && snapshot.status === "ready") {
           log("Removing unreferenced project snapshot " + snapshot.name, prefix);
           await instabox.removeSnapshot(snapshot.id);
         }
       }
     }
-    for (const box of await instabox.boxes()) {
+    for (const box of boxes) {
       if (box.metadata?.["managed-by"] === owner && box.state === "error") {
         log("Removing failed sandbox " + box.name, prefix);
         await instabox.removeBox(box.id);

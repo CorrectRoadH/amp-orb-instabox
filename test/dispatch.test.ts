@@ -1,8 +1,7 @@
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { execFile } from "node:child_process";
-import { mkdtemp, copyFile, chmod, readFile, writeFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, mkdtemp, copyFile, chmod, readFile, writeFile, rm } from "node:fs/promises";
 import { join, delimiter } from "node:path";
 import { promisify } from "node:util";
 import { build } from "esbuild";
@@ -30,6 +29,7 @@ interface Step {
   hang?: boolean;
   stderr?: string;
   idempotencyKey?: string;
+  advanceClock?: boolean;
 }
 function list(...states: string[]): Step {
   return { starts: ["ls"], output: states.map(box) };
@@ -38,20 +38,22 @@ function snapshots(...values: unknown[]): Step {
   return { starts: ["snapshot", "ls"], output: values };
 }
 
+const tmp = "/tmp/agent-runs/amp-orb-instabox/impl-hibernate";
 let buildFolder: string;
 let executable: string;
 let folder: string;
 let env: NodeJS.ProcessEnv;
 
 beforeAll(async () => {
-  buildFolder = await mkdtemp(join(tmpdir(), "aoi-build-"));
+  await mkdir(tmp, { recursive: true });
+  buildFolder = await mkdtemp(join(tmp, "aoi-build-"));
   executable = join(buildFolder, "dispatch.mjs");
   await build({ entryPoints: ["src/cli.ts"], bundle: true, platform: "node", target: "node20", format: "esm", loader: { ".sh": "text" }, outfile: executable });
   await chmod(executable, 0o755);
 });
 afterAll(async () => { await rm(buildFolder, { recursive: true, force: true }); });
 beforeEach(async () => {
-  folder = await mkdtemp(join(tmpdir(), "aoi-test-"));
+  folder = await mkdtemp(join(tmp, "aoi-test-"));
   const fake = join(folder, "instabox");
   await copyFile("test/fake-instabox.cjs", fake);
   await chmod(fake, 0o755);
@@ -59,7 +61,7 @@ beforeEach(async () => {
     PATH: folder + delimiter + process.env.PATH,
     FAKE_LOG: join(folder, "calls.jsonl"),
     FAKE_STEPS: join(folder, "steps.json"),
-    AOI_ACCOUNTS: JSON.stringify([{ name: "default", apiKey: "ibk_test" }]),
+    AOI_ACCOUNTS: JSON.stringify([{ name: "default", apiKey: "ibk_test", pause: "suspend" }]),
     ORB_OPERATION: "spawn",
     ORB_ID: orbId,
     ORB_IMAGE: image,
@@ -220,7 +222,7 @@ describe("pause and delete", () => {
       snapshots(old, { ...recent, status: "pending" }, other),
       snapshots(old, recent, other), { starts: ["snapshot", "rm", "--yes", "sn_old"] },
       { starts: ["suspend", "m_orb"] },
-    ], { ORB_OPERATION: "pause", ORB_SNAPSHOT_ID: id, NODE_OPTIONS: "--require=" + clock });
+    ], { ORB_OPERATION: "pause", ORB_SNAPSHOT_ID: id, AOI_ACCOUNTS: accountsWithPause("hibernate"), NODE_OPTIONS: "--require=" + clock });
     expect(calls[2]).toContain("--no-wait");
   });
 
@@ -235,15 +237,15 @@ describe("pause and delete", () => {
       list("suspended"), { starts: ["resume", "m_orb"] }, snapshots(),
       { starts: ["snapshot", "save", "m_orb", "--name", name] }, snapshots(recent),
       { starts: ["suspend", "m_orb"] },
-    ], { ORB_OPERATION: "pause", ORB_SNAPSHOT_ID: id, NODE_OPTIONS: "--require=" + clock });
+    ], { ORB_OPERATION: "pause", ORB_SNAPSHOT_ID: id, AOI_ACCOUNTS: accountsWithPause("hibernate"), NODE_OPTIONS: "--require=" + clock });
   });
 
   it.each(["pause", "delete"])("makes %s of a missing sandbox a no-op", async op => {
-    await run([list()], { ORB_OPERATION: op, ORB_SNAPSHOT_ID: "project" });
+    await run([list(), ...(op === "delete" ? [snapshots()] : [])], { ORB_OPERATION: op, ORB_SNAPSHOT_ID: "project" });
   });
 
   it("removes the sandbox by id and tolerates a concurrent deletion", async () => {
-    await run([list("suspending"), { starts: ["rm", "--yes", "m_orb"], exit: 4 }], { ORB_OPERATION: "delete" });
+    await run([list("suspending"), { starts: ["rm", "--yes", "m_orb"], exit: 4 }, snapshots()], { ORB_OPERATION: "delete" });
   });
 });
 
@@ -299,10 +301,10 @@ describe("maintenance", () => {
   it("preserves referenced project snapshots and removes owned failed sandboxes", async () => {
     await fakeOutput("amp", JSON.stringify([{ snapshotId: "referenced/project" }]));
     await run([
+      { starts: ["ls"], output: [box("error"), { ...box("error"), id: "m_other", metadata: {} }] },
       snapshots(base, snapshot("sn_live", snapshotPrefix("referenced/project") + "1767225600"),
         snapshot("sn_old", snapshotPrefix("old/project") + "1767225600")),
       { starts: ["snapshot", "rm", "--yes", "sn_old"] },
-      { starts: ["ls"], output: [box("error"), { ...box("error"), id: "m_other", metadata: {} }] },
       { starts: ["rm", "--yes", "m_orb"] },
     ], { AOI_PROJECTS: "my-project" }, ["prune"]);
   });
@@ -333,24 +335,25 @@ describe("maintenance", () => {
   });
 });
 
+async function runMulti(routes: Record<string, Step[]>, overrides: NodeJS.ProcessEnv = {}, args: string[] = []) {
+  const routesFile = join(folder, "routes.json");
+  await writeFile(routesFile, JSON.stringify(routes));
+  for (const key of Object.keys(routes)) {
+    await writeFile(join(folder, "calls.jsonl." + key), "");
+  }
+  const child = await exec(executable, args, { env: { ...env, FAKE_ROUTES: routesFile, ...overrides }, timeout: 10_000 });
+  const logs: Record<string, Array<{ args: string[]; apiKey?: string; httpsProxy?: string; httpProxy?: string; allProxy?: string }>> = {};
+  for (const key of Object.keys(routes)) {
+    const content = await readFile(join(folder, "calls.jsonl." + key), "utf8").catch(() => "");
+    logs[key] = content.trim() ? content.trim().split("\n").map(line => JSON.parse(line)) : [];
+    expect(logs[key]).toHaveLength(routes[key].length);
+  }
+  return { child, logs };
+}
+
 describe("multi-account and per-key proxy", () => {
   const orbName = orbId.toLowerCase();
 
-  async function runMulti(routes: Record<string, Step[]>, overrides: NodeJS.ProcessEnv = {}, args: string[] = []) {
-    const routesFile = join(folder, "routes.json");
-    await writeFile(routesFile, JSON.stringify(routes));
-    for (const key of Object.keys(routes)) {
-      await writeFile(join(folder, "calls.jsonl." + key), "");
-    }
-    const child = await exec(executable, args, { env: { ...env, FAKE_ROUTES: routesFile, ...overrides }, timeout: 10_000 });
-    const logs: Record<string, Array<{ args: string[]; apiKey?: string; httpsProxy?: string; httpProxy?: string; allProxy?: string }>> = {};
-    for (const key of Object.keys(routes)) {
-      const content = await readFile(join(folder, "calls.jsonl." + key), "utf8").catch(() => "");
-      logs[key] = content.trim() ? content.trim().split("\n").map(line => JSON.parse(line)) : [];
-      expect(logs[key]).toHaveLength(routes[key].length);
-    }
-    return { child, logs };
-  }
 
   it("loads ./accounts.json automatically when AOI_ACCOUNTS is unset, and errors when missing", async () => {
     const { AOI_ACCOUNTS: _unused, ...withoutAccounts } = env;
@@ -411,15 +414,15 @@ describe("multi-account and per-key proxy", () => {
   });
 
   it("routes pause and delete to the account owning the sandbox", async () => {
-    const twoAccounts = JSON.stringify([{ apiKey: "ibk_one" }, { apiKey: "ibk_two" }]);
+    const twoAccounts = JSON.stringify([{ apiKey: "ibk_one" }, { apiKey: "ibk_two", pause: "suspend" }]);
     await runMulti({
       ibk_one: [list()],
       ibk_two: [list("running"), { starts: ["suspend", "m_orb"] }],
     }, { AOI_ACCOUNTS: twoAccounts, ORB_OPERATION: "pause" });
 
     await runMulti({
-      ibk_one: [list()],
-      ibk_two: [list("suspended"), { starts: ["rm", "--yes", "m_orb"] }],
+      ibk_one: [list(), snapshots()],
+      ibk_two: [list("suspended"), { starts: ["rm", "--yes", "m_orb"] }, snapshots()],
     }, { AOI_ACCOUNTS: twoAccounts, ORB_OPERATION: "delete" });
   });
 
@@ -430,7 +433,7 @@ describe("multi-account and per-key proxy", () => {
       ibk_two: [list(), snapshots(base), { starts: ["create"], exit: 75 }],
     }));
     await expect(exec(executable, [], {
-      env: { ...env, FAKE_ROUTES: routesFile, AOI_ACCOUNTS: JSON.stringify([{ apiKey: "ibk_one" }, { apiKey: "ibk_two" }]) },
+      env: { ...env, FAKE_ROUTES: routesFile, AOI_ACCOUNTS: JSON.stringify([{ apiKey: "ibk_one", pause: "suspend" }, { apiKey: "ibk_two", pause: "suspend" }]) },
     })).rejects.toMatchObject({ code: 75, stderr: expect.stringContaining("no capacity") });
   });
 
@@ -483,7 +486,12 @@ describe("dispatch metrics", () => {
         snapshots(snapshot("saved", snapshotPrefix(snapshotId) + timestamp)), { starts: ["suspend"] }], {
         AOI_METRICS_URL, ORB_OPERATION: "pause", ORB_SNAPSHOT_ID: snapshotId, NODE_OPTIONS: "--require=" + injection,
       });
-      await run([list()], { AOI_METRICS_URL, ORB_OPERATION: "delete" });
+      await run([list(), snapshots()], { AOI_METRICS_URL, ORB_OPERATION: "delete" });
+      await run([list(), snapshots(orbSnapshot), { starts: ["create"] }, list("running"),
+        snapshots(orbSnapshot), { starts: ["snapshot", "rm", "--yes", "sn_orb"] }, ...prepare], { AOI_METRICS_URL });
+      await run([listing({ ...box("running"), runStartedAt: "2026-01-01T00:00:00Z" }), snapshots(orbSnapshot), removeOrb], {
+        AOI_METRICS_URL, ORB_OPERATION: "pause", AOI_ACCOUNTS: accountsWithPause("hibernate"),
+      });
       await expect(run([list(), snapshots(base), { starts: ["create"], exit: 75 }], { AOI_METRICS_URL }))
         .rejects.toMatchObject({ code: 75 });
 
@@ -492,6 +500,8 @@ describe("dispatch metrics", () => {
         ["spawn", "success", "default", "resumed"],
         ["pause", "success", "default", "snapshot_saved"],
         ["delete", "success", "", "missing"],
+        ["spawn", "success", "default", "restored"],
+        ["pause", "success", "default", "hibernated"],
         ["spawn", "limited", "", "none"],
       ].map(([operation, outcome, account, path]) => ({
         path: "/events", body: { operation, outcome, account, path, durationSeconds: expect.any(Number) },
@@ -523,5 +533,187 @@ describe("dispatch metrics", () => {
       await new Promise<void>(resolve => hung.close(() => resolve()));
     }
     expect(await child(url)).toEqual(expected);
+  });
+});
+
+function accountsWithPause(pause?: string): string {
+  return JSON.stringify([{ apiKey: "ibk_test", name: "default", pause }]);
+}
+
+const orbSnapshotName = "aoi-orb-amp-thread-1767312000";
+const orbSnapshot = snapshot("sn_orb", orbSnapshotName, "ready", "2026-01-02T00:00:00Z");
+const otherOrbSnapshot = snapshot("sn_other", "aoi-orb-amp-other-1767225600");
+const saveOrb: Step = { starts: ["snapshot", "save", "m_orb", "--name", orbSnapshotName, "--no-wait"] };
+const suspendOrb: Step = { starts: ["suspend", "m_orb"] };
+const removeOrb: Step = { starts: ["rm", "--yes", "m_orb"] };
+const usage = (tier: string, maxSnapshots = 5): Step => ({
+  starts: ["usage"], output: { org: { tier }, limits: { maxSnapshots } },
+});
+const listing = (...boxes: object[]): Step => ({ starts: ["ls"], output: boxes });
+const copying = listing({ ...box("stopped"), desiredState: "running", operationId: "op_copy" });
+
+async function hibernatePause(steps: Step[], pause: string | undefined = "hibernate", advanceClock = false) {
+  const clock = join(folder, "hibernate-clock.cjs");
+  await writeFile(clock, [
+    "Date.now = () => 1767312000000;",
+    ...(advanceClock ? [
+      "const realNow = performance.now.bind(performance);",
+      "const { existsSync } = require('node:fs');",
+      "Object.defineProperty(performance, 'now', { value: () => realNow() + (existsSync(process.env.FAKE_LOG + '.advance') ? 260000 : 0) });",
+    ] : []),
+  ].join("\n"));
+  return run(steps, {
+    ORB_OPERATION: "pause",
+    AOI_ACCOUNTS: accountsWithPause(pause === "default" ? undefined : pause),
+    NODE_OPTIONS: "--require=" + clock,
+  });
+}
+
+describe("hibernate", () => {
+  it.each(["running", "suspended", "stopped"])("saves a %s sandbox and removes it only after ready", async state => {
+    const old = snapshot("sn_old", "aoi-orb-amp-thread-1767225600");
+    const wake = state === "suspended" ? [{ starts: ["resume", "m_orb", "--no-vault"] }] : [];
+    await hibernatePause([
+      list(state), ...wake, snapshots(base, old), usage("paid"), saveOrb,
+      snapshots(base, old, { ...orbSnapshot, status: "pending" }),
+      snapshots(base, old, orbSnapshot), removeOrb, { starts: ["snapshot", "rm", "--yes", "sn_old"] },
+    ]);
+  });
+
+  it("drops the oldest ready snapshot of an orb without a box to reserve an image-sync slot", async () => {
+    const pending = { ...orbSnapshot, id: "sn_pending", name: "aoi-orb-amp-pending-1767225600", status: "pending" };
+    const newer = { ...orbSnapshot, id: "sn_newer", name: "aoi-orb-amp-newer-1767312000" };
+    const liveByName = snapshot("sn_live_name", "aoi-orb-amp-live-1767139200", "ready", "2025-12-31T00:00:00Z");
+    const liveById = snapshot("sn_live_id", "aoi-orb-amp-renamed-1767139200", "ready", "2025-12-31T00:00:00Z");
+    const original = [base, newer, pending, liveByName, liveById];
+    await hibernatePause([
+      list("running"), snapshots(...original, otherOrbSnapshot), usage("free", 7),
+      listing(box("running"), { ...box("running"), name: "amp-live", metadata: { "orb-id": "amp-Renamed" } }),
+      { starts: ["snapshot", "rm", "--yes", "sn_other"] },
+      snapshots(...original), saveOrb, snapshots(...original, orbSnapshot), removeOrb,
+    ]);
+  });
+
+  it("suspends when the account cannot reserve a snapshot slot without deleting a live orb's snapshot", async () => {
+    await hibernatePause([
+      list("running"), snapshots(base, otherOrbSnapshot), usage("free", 3),
+      listing(box("running"), { ...box("stopped"), name: "amp-other" }), suspendOrb,
+    ]);
+  });
+
+  it("suspends and preserves a pending snapshot when the copy budget runs out", async () => {
+    await hibernatePause([
+      list("running"), snapshots(base), usage("free"), saveOrb,
+      { ...snapshots({ ...orbSnapshot, status: "pending" }), advanceClock: true }, suspendOrb,
+    ], "hibernate", true);
+  });
+
+  it("removes a failed snapshot and suspends the box", async () => {
+    await hibernatePause([
+      list("running"), snapshots(base), usage("free"), saveOrb,
+      snapshots({ ...orbSnapshot, status: "error" }), { starts: ["snapshot", "rm", "--yes", "sn_orb"] }, suspendOrb,
+    ]);
+  });
+
+  it.each(["ready", "pending"])("reuses a fresh %s snapshot without usage or another save", async status => {
+    await hibernatePause([
+      listing({ ...box("running"), runStartedAt: "2026-01-01T00:00:00Z" }),
+      snapshots({ ...orbSnapshot, status }),
+      ...(status === "pending" ? [snapshots(orbSnapshot)] : []),
+      removeOrb,
+    ]);
+  });
+
+  it("does not delete the box if the new snapshot name collides with an older run", async () => {
+    await hibernatePause([
+      listing({ ...box("running"), runStartedAt: orbSnapshot.createdAt }),
+      snapshots(orbSnapshot), suspendOrb,
+    ]);
+  });
+
+  it("reads usage once on default Free mode and suspends in auto on paid", async () => {
+    await hibernatePause([list("running"), usage("free"), snapshots(base), saveOrb, snapshots(orbSnapshot), removeOrb], "default");
+    await hibernatePause([list("running"), usage("paid"), suspendOrb], "auto");
+  });
+
+  it("prefers an orb snapshot over the project snapshot on another account", async () => {
+    await runMulti({
+      ibk_one: [list(), snapshots(base, snapshot("sn_project", snapshotPrefix("project") + "1767225600"))],
+      ibk_two: [
+        list(), snapshots(orbSnapshot),
+        { starts: ["create", "--name", "amp-thread", "--snapshot", "sn_orb"] }, list("running"),
+        snapshots(orbSnapshot, otherOrbSnapshot), { starts: ["snapshot", "rm", "--yes", "sn_orb"] }, ...prepare,
+      ],
+    }, {
+      AOI_ACCOUNTS: JSON.stringify([{ apiKey: "ibk_one" }, { apiKey: "ibk_two" }]), ORB_SNAPSHOT_ID: "project",
+    });
+  });
+
+  it("waits for the pending restore operation without starting the stopped sandbox", async () => {
+    await run([
+      copying, copying, list("running"), snapshots(orbSnapshot),
+      { starts: ["snapshot", "rm", "--yes", "sn_orb"] }, ...prepare,
+    ]);
+  });
+
+  it("reports that an exit 6 restore is still copying", async () => {
+    await script([
+      list(), snapshots(orbSnapshot), { starts: ["create"], exit: 6, output: { createRunning: true } },
+    ]);
+    await expect(exec(executable, [], { env })).rejects.toMatchObject({
+      stderr: expect.stringContaining("Restoring hibernated orb amp-thread on default; it is still copying, retry to continue"),
+    });
+  });
+
+  it("hibernates the oldest eligible idle box and retries create on that account", async () => {
+    const idle = { ...box("stopped"), id: "m_idle", name: "amp-idle", updatedAt: "2026-01-01T00:00:00Z" };
+    const newer = { ...idle, id: "m_newer", name: "amp-newer", updatedAt: "2026-01-02T00:00:00Z" };
+    const operation = { ...idle, name: "amp-copying", operationId: "op_copy" };
+    const idleSnapshot = { ...orbSnapshot, id: "sn_idle", name: "aoi-orb-amp-idle-1767312000" };
+    const clock = join(folder, "eviction-clock.cjs");
+    await writeFile(clock, "Date.now = () => 1767312000000;");
+    await run([
+      listing(idle, newer, operation), snapshots(orbSnapshot),
+      { starts: ["create", "--name", "amp-thread", "--snapshot", "sn_orb"], exit: 5 },
+      usage("free", 4), listing(newer, operation, idle), snapshots(orbSnapshot, otherOrbSnapshot, base),
+      listing(newer, operation, idle),
+      { starts: ["snapshot", "rm", "--yes", "sn_other"] }, snapshots(orbSnapshot, base),
+      { starts: ["snapshot", "save", "m_idle", "--name", idleSnapshot.name] }, snapshots(orbSnapshot, base, idleSnapshot),
+      { starts: ["rm", "--yes", "m_idle"] },
+      { starts: ["create", "--name", "amp-thread", "--snapshot", "sn_orb"] }, list("running"),
+      snapshots(orbSnapshot, base, idleSnapshot), { starts: ["snapshot", "rm", "--yes", "sn_orb"] }, ...prepare,
+    ], { AOI_ACCOUNTS: accountsWithPause("auto"), NODE_OPTIONS: "--require=" + clock });
+  });
+
+  it("reports occupied slots if the only candidate is a suspend account", async () => {
+    await script([listing({ ...box("suspended"), name: "amp-occupied" }), snapshots(base), { starts: ["create"], exit: 5 }]);
+    await expect(exec(executable, [], { env })).rejects.toMatchObject({
+      code: 1, stderr: expect.stringContaining("default: amp-occupied"),
+    });
+  });
+
+  it("deletes boxes and matching snapshots across accounts", async () => {
+    await runMulti({
+      ibk_one: [list("running"), removeOrb, snapshots(orbSnapshot, base), { starts: ["snapshot", "rm", "--yes", "sn_orb"] }],
+      ibk_two: [list(), snapshots({ ...orbSnapshot, status: "pending" }, otherOrbSnapshot), { starts: ["snapshot", "rm", "--yes", "sn_orb"] }],
+    }, {
+      AOI_ACCOUNTS: JSON.stringify([{ apiKey: "ibk_one" }, { apiKey: "ibk_two" }]), ORB_OPERATION: "delete",
+    });
+  });
+
+  it("prunes only orb snapshots created before the running box's current run on the same account", async () => {
+    const currentRun = snapshot("sn_current_run", "aoi-orb-amp-thread-1767484800", "ready", "2026-01-04T00:00:00Z");
+    const timeUnknown = { ...orbSnapshot, id: "sn_no_time", name: "aoi-orb-amp-thread-1767225600", createdAt: undefined };
+    const differentOrb = { ...box("running"), name: "amp-different", runStartedAt: "2026-01-03T00:00:00Z" };
+    await runMulti({
+      ibk_one: [
+        listing({ ...box("running"), runStartedAt: "2026-01-03T00:00:00Z" }),
+        snapshots(orbSnapshot, currentRun, timeUnknown, otherOrbSnapshot, base),
+        { starts: ["snapshot", "rm", "--yes", "sn_orb"] },
+      ],
+      ibk_two: [listing(box("running"), differentOrb), snapshots(orbSnapshot)],
+    }, {
+      AOI_ACCOUNTS: JSON.stringify([{ apiKey: "ibk_one" }, { apiKey: "ibk_two" }]),
+    }, ["prune"]);
   });
 });

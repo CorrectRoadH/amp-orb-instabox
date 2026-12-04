@@ -7,11 +7,14 @@ import type { Size, Snapshot } from "./instabox.js";
 export const defaultImage = "us-central1-docker.pkg.dev/amp-prod-0/amp-orb/amp-orb:latest";
 export const owner = "amp-orb-instabox";
 
+const pauseMode = z.enum(["auto", "suspend", "hibernate"]);
+
 export interface Account {
   name: string;
   apiKey: string;
   proxy?: string;
   autoSuspend?: string;
+  pause?: z.infer<typeof pauseMode>;
 }
 
 const accountEntrySchema = z.object({
@@ -19,6 +22,7 @@ const accountEntrySchema = z.object({
   apiKey: z.string().min(1),
   proxy: z.string().min(1).optional(),
   autoSuspend: z.string().min(1).optional(),
+  pause: pauseMode.optional(),
 });
 
 export function accounts(env: NodeJS.ProcessEnv): Account[] {
@@ -39,6 +43,7 @@ export function accounts(env: NodeJS.ProcessEnv): Account[] {
     apiKey: entry.apiKey,
     proxy: entry.proxy,
     autoSuspend: entry.autoSuspend,
+    pause: entry.pause,
   }));
 }
 
@@ -75,6 +80,10 @@ export function snapshotPrefix(id: string): string {
     ? sanitized.slice(0, max - 9) + "-" + hash(id, 8)
     : sanitized;
   return "aoi-snap-" + stem + "-";
+}
+
+export function orbSnapshotOwner(name: string): string | undefined {
+  return /^aoi-orb-(amp-[a-z0-9][a-z0-9-]{0,58})-[0-9]{10,13}$/.exec(name)?.[1];
 }
 
 export function projectStem(name: string): string | undefined {
