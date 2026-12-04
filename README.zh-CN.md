@@ -8,6 +8,14 @@
 - **项目快照（Project Snapshots）**：支持将 Amp 项目快照保存为 Instabox 快照，新建 Orb 时直接基于快照启动。
 - **无本地状态**：所有状态保存在你的 Instabox 工作区中，无需额外数据库。
 
+### 工作原理一览
+
+你的电脑（或 Docker 容器）只运行一个轻量级的 **provider 守护进程**（`amp orb provider`），负责接收 Amp 下发的 `spawn` / `pause` / `delete` 指令并调用 Instabox CLI。真正的编码沙箱运行在 **Instabox 云端**，不占用你本机的容器资源。
+
+Instabox 中会自动维护两类快照：
+- **基础镜像快照（`aoi-img-*`）**：由 `image sync` 从 Amp 容器镜像同步生成，作为新建 Orb 的启动底包。
+- **项目快照（`aoi-snap-*`）**：在 Amp 触发 `pause` 并要求保存快照时自动生成，同一项目下次新建 Orb 时直接复用。
+
 ---
 
 ## 1. 准备工作与 Key 获取
@@ -84,7 +92,7 @@ docker compose up -d
 docker compose logs -f
 ```
 
-`docker compose up -d` 会先执行 `image-sync`，等基础快照就绪后再自动启动 `provider`。
+`compose.yaml` 内置了两个串联服务：`image-sync`（一次性初始化，确保基础快照就绪）和 `provider`（在 `image-sync` 成功后以 `restart: unless-stopped` 常驻运行 `amp orb provider`）。
 
 随时可以运行只读自检验证配置是否正确：
 
@@ -168,13 +176,17 @@ INSTABOX_API_KEYS=ibk_key1,ibk_key2,ibk_key3
 ]
 ```
 
-然后在 `.env` 中指向该文件路径（或直接写入一行 JSON 数组）：
+然后在 `.env` 中指向该文件路径（本地运行）或直接内联写入 JSON 数组：
 
 ```dotenv
+# 本地 Node.js 运行：
 AOI_ACCOUNTS=./accounts.json
+
+# Docker / Docker Compose（直接内联 JSON，无需改 compose.yaml 挂载文件）：
+# AOI_ACCOUNTS=[{"name":"free-1","apiKey":"ibk_...","proxy":"http://user:pass@proxy1.example.com:8080","autoSuspend":"30m"}]
 ```
 
-> **说明：** `image sync`、`doctor`、`prune` 都会自动遍历所有已配置的账号。项目快照（`ORB_SNAPSHOT_ID`）属于保存它的那个 Instabox 工作区；若该账号满额顺延到其他账号，会退回从基础镜像冷启动。
+> **说明：** 如果希望在 Docker Compose 中挂载文件，在 `compose.yaml` 的两个服务下都加上 `- ./accounts.json:/app/accounts.json:ro` 并设置 `AOI_ACCOUNTS=/app/accounts.json`。`image sync`、`doctor`、`prune` 都会自动遍历所有已配置的账号。项目快照（`ORB_SNAPSHOT_ID`）属于保存它的那个 Instabox 工作区；若该账号满额顺延到其他账号，会退回从基础镜像冷启动。
 
 ### Instabox Free 免费套餐说明
 
@@ -208,10 +220,10 @@ AOI_TYPES=/app/types.free.json
 | `AOI_TYPES` | 否 | 内置 [`types.json`](types.json) | `ORB_TYPE` → `{ vcpus, memMiB }` 规格映射 JSON 文件路径。必须包含 `default` 项，且所有规格须在套餐允许范围内。Free 套餐请用 [`types.free.json`](types.free.json)。 |
 | `AOI_AUTO_SUSPEND` | 否 | `0` | Instabox 空闲自动挂起时长。默认 `0` 表示由 Amp 控制暂停。**Free 套餐必须设为 `30m`。** |
 | `AOI_BASE_TEMPLATE` | 否 | `minimal` | `image sync` 重建 Amp 镜像时使用的 Instabox 模板（Pro 及以上套餐默认 `minimal`：8 GiB 精简根分区，无桌面/VNC/Docker）。设为 `none`、处于 Free 套餐、或镜像发行版不匹配时会自动回退到 `instabox snapshot import`。 |
-| `AOI_SECRETS` | 否 | `none` | 注入到每个 Orb 中的 Instabox 组织 Secrets：`none`、`all` 或逗号分隔的 `NAME1,NAME2`。 |
+| `AOI_SECRETS` | 否 | `none` | 注入到运行中 Orb 沙箱**内部**的 Instabox 组织 Secrets（`none`、`all` 或 `NAME1,NAME2`）。默认 `none` 以避免把个人密钥带入沙箱（Git 凭证由 Amp 自行注入）。 |
 | `AOI_ALLOW_DOMAINS` | 否 | 未设置（不限制） | Orb 出站域名白名单（逗号分隔）。启用时必须包含 Amp 域名（`ampcode.com`、`static.ampcode.com`、`tunnel.ampcode.com`、`storage.googleapis.com`）以及你的 Git 托管域名；`doctor` 会校验 Amp 域名。 |
-| `AOI_PROJECTS` | 否 | 未设置 | 该 Instabox 工作区中可能存在快照的 **所有** Amp 项目 ID（逗号分隔），供 `prune` 清理过期项目快照使用。 |
-| `AMP_API_KEY` | 否 | 未设置 | 在无人值守环境运行 `prune` 时，用于拉取 Amp 项目快照列表的凭证。 |
+| `AOI_PROJECTS` | 否 | 未设置 | 该 Instabox 工作区中可能存在快照的 **所有** Amp 项目 ID（逗号分隔），仅用于 `prune`。 |
+| `AMP_API_KEY` | 否 | 未设置 | 可选的 Amp API Key（注意不同于 `AMP_ORB_PROVIDER_TOKEN`）。仅在无人值守环境（如 cron/CI）配合 `AOI_PROJECTS` 运行 `prune` 时需要。 |
 
 ---
 
@@ -256,7 +268,9 @@ docker compose run --rm --entrypoint /app/dispatch.mjs provider doctor --check-o
 
 ### 清理残留资源（`prune`）
 
-清理归属本 provider 的失败状态（`error`）沙箱。如果配置了 `AOI_PROJECTS`（无人值守环境还需 `AMP_API_KEY`），还会清理已不再被引用的项目快照。
+- **始终清理**：归属本 provider（`managed-by=amp-orb-instabox`）且处于失败状态（`error`）的沙箱。
+- **配置了 `AOI_PROJECTS` 时**：额外清理已不再被这些 Amp 项目引用的项目快照（`aoi-snap-*`；无人值守环境还需配 `AMP_API_KEY`）。
+- **绝不触碰**：运行中/挂起中的 Orb、非本 provider 创建的沙箱，以及基础镜像快照（`aoi-img-*`）。
 
 > **警告：** 只有当 `AOI_PROJECTS` 包含共享当前 Instabox 工作区的 **全部** Amp 项目时才可设置，否则未列出的项目快照会被误删。未设置 `AOI_PROJECTS` 时，`prune` 仅清理失败沙箱。
 
@@ -308,7 +322,7 @@ docker run -d --name amp-orb-instabox --restart unless-stopped \
 ## 7. 常见问题排查
 
 - **启动 Orb 时报错 `No ready base snapshot`**：还没有同步基础镜像，先运行 `image sync`（自定义镜像请加 `--image REF`）。
-- **报错 `ORB_TYPE ... is unavailable on the current plan` 或 `Set AOI_AUTO_SUSPEND=30m`**：当前是 Instabox Free 套餐，请按 [第 3 节（Instabox Free 免费套餐配置）](#3-instabox-free-免费套餐配置) 配置 `.env`。
+- **报错 `ORB_TYPE ... is unavailable on the current plan` 或 `Set AOI_AUTO_SUSPEND=30m`**：当前是 Instabox Free 套餐，请按 [第 3 节](#3-多-key-自动切换独立代理与-free-套餐配置) 配置 `.env`。
 - **`image sync` 或 `pause` 时报权限 / 403 错误**：`INSTABOX_API_KEY` 缺少 `images:write` 或 `images:delete` 权限，请按 [第 1.2 节](#12-instabox_api_key从-instabox-获取) 的命令重新创建。
 - **Orb 状态异常或重复响应**：检查是否对同一个 `AMP_ORB_PROVIDER_TOKEN` 启动了多个 provider 进程。
 

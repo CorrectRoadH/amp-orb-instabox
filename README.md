@@ -8,6 +8,14 @@ Run [Amp self-hosted orbs](https://ampcode.com/docs/orbs/self-hosted) on [Instab
 - **Project snapshots**: Amp project snapshots are saved as Instabox snapshots so new orbs start warm.
 - **Stateless provider**: All state lives in your Instabox workspace—no local database required.
 
+### How It Works
+
+Your machine (or Docker container) only runs a lightweight **provider daemon** (`amp orb provider`), which listens to Amp for `spawn`, `pause`, and `delete` jobs and calls the Instabox CLI. The actual coding sandboxes run **in the cloud on Instabox**, not on your machine.
+
+Two kinds of snapshots are managed in Instabox:
+- **Base image snapshots (`aoi-img-*`)**: Built/imported by `image sync` from Amp's OCI image; used as the starting image for new orbs.
+- **Project snapshots (`aoi-snap-*`)**: Saved automatically during `pause` when Amp requests a project snapshot; reused when spawning new orbs for the same project.
+
 ---
 
 ## 1. Prerequisites & API Keys
@@ -84,7 +92,7 @@ docker compose up -d
 docker compose logs -f
 ```
 
-`docker compose up -d` runs `image-sync` first and automatically starts `provider` once the base snapshot is ready.
+`compose.yaml` defines two chained services: `image-sync` (one-shot init that ensures the base snapshot is ready) and `provider` (runs `amp orb provider` with `restart: unless-stopped` after `image-sync` succeeds).
 
 Run a read-only health check anytime:
 
@@ -168,13 +176,17 @@ Copy [`accounts.example.json`](accounts.example.json) to `accounts.json` (alread
 ]
 ```
 
-Then point `AOI_ACCOUNTS` to the file path (or pass the JSON array inline) in `.env`:
+Then point `AOI_ACCOUNTS` to the file path (for local runs) or pass the JSON array inline in `.env`:
 
 ```dotenv
+# Local Node.js:
 AOI_ACCOUNTS=./accounts.json
+
+# Docker / Docker Compose (inline JSON works without adding volume mounts):
+# AOI_ACCOUNTS=[{"name":"free-1","apiKey":"ibk_...","proxy":"http://user:pass@proxy1.example.com:8080","autoSuspend":"30m"}]
 ```
 
-> **Note:** `image sync`, `doctor`, and `prune` automatically run across all configured accounts. Project snapshots (`ORB_SNAPSHOT_ID`) belong to the Instabox workspace where they were saved; if that account is full when spawning, another account falls back to its base snapshot.
+> **Note:** If you prefer a file in Docker Compose, mount `- ./accounts.json:/app/accounts.json:ro` on both services in `compose.yaml` and set `AOI_ACCOUNTS=/app/accounts.json`. `image sync`, `doctor`, and `prune` automatically run across all configured accounts. Project snapshots (`ORB_SNAPSHOT_ID`) belong to the Instabox workspace where they were saved; if that account is full when spawning, another account falls back to its base snapshot.
 
 ### Instabox Free Plan Notes
 
@@ -208,10 +220,10 @@ AOI_TYPES=/app/types.free.json
 | `AOI_TYPES` | No | Built-in [`types.json`](types.json) | Path to a JSON map of `ORB_TYPE` → `{ vcpus, memMiB }`. Must include a `default` entry and only sizes allowed by your plan. Use [`types.free.json`](types.free.json) for Free. |
 | `AOI_AUTO_SUSPEND` | No | `0` | Instabox idle auto-suspend duration. `0` lets Amp control pauses. **Must be `30m` on the Free plan.** |
 | `AOI_BASE_TEMPLATE` | No | `minimal` | Instabox template used by `image sync` to rebuild Amp's image (Pro plan and up: lean 8 GiB root, no desktop/VNC/Docker). Falls back to `instabox snapshot import` when set to `none`, on the Free plan, or if the image OS differs. |
-| `AOI_SECRETS` | No | `none` | Instabox org Secrets to expose inside orbs: `none`, `all`, or `NAME1,NAME2`. |
+| `AOI_SECRETS` | No | `none` | Instabox org Secrets injected *inside* orb sandboxes (`none`, `all`, or `NAME1,NAME2`). Kept `none` by default so personal secrets stay out of orbs (Amp supplies Git credentials itself). |
 | `AOI_ALLOW_DOMAINS` | No | Unset (unrestricted) | Comma-separated outbound domain allow list for orbs. Must include Amp domains (`ampcode.com`, `static.ampcode.com`, `tunnel.ampcode.com`, `storage.googleapis.com`) and your Git host; `doctor` validates Amp's domains. |
-| `AOI_PROJECTS` | No | Unset | Comma-separated list of **all** Amp projects whose snapshots may exist in this Instabox workspace. Used by `prune`. |
-| `AMP_API_KEY` | No | Unset | Amp API key for listing project snapshots when running `prune` in an unattended environment. |
+| `AOI_PROJECTS` | No | Unset | Comma-separated list of **all** Amp projects whose snapshots may exist in this Instabox workspace. Used only by `prune`. |
+| `AMP_API_KEY` | No | Unset | Optional Amp API key (distinct from `AMP_ORB_PROVIDER_TOKEN`). Only needed when running `prune` with `AOI_PROJECTS` in an unattended environment (e.g. cron/CI). |
 
 ---
 
@@ -256,7 +268,9 @@ docker compose run --rm --entrypoint /app/dispatch.mjs provider doctor --check-o
 
 ### Clean Up (`prune`)
 
-Removes failed (`error`) sandboxes owned by `amp-orb-instabox`. If `AOI_PROJECTS` (and `AMP_API_KEY` if unattended) is set, also removes project snapshots no longer referenced by those Amp projects.
+- **Always cleans**: Failed (`error`) sandboxes owned by `amp-orb-instabox` (`managed-by=amp-orb-instabox`).
+- **When `AOI_PROJECTS` is set**: Also removes unreferenced project snapshots (`aoi-snap-*`) that no longer belong to any listed Amp project (set `AMP_API_KEY` if running unattended).
+- **Never touches**: Running/suspended orbs, sandboxes not created by this provider, or base image snapshots (`aoi-img-*`).
 
 > **Warning:** Only set `AOI_PROJECTS` when it lists **every** Amp project sharing this Instabox workspace; otherwise snapshots from unlisted projects would be pruned. Without `AOI_PROJECTS`, `prune` only removes failed sandboxes.
 
@@ -308,7 +322,7 @@ See [`examples/kubernetes.yaml`](examples/kubernetes.yaml):
 ## 7. Troubleshooting
 
 - **`No ready base snapshot` on spawn**: Run `image sync` (or `image sync --image REF` for custom images) before spawning orbs.
-- **`ORB_TYPE ... is unavailable on the current plan` or `Set AOI_AUTO_SUSPEND=30m`**: You are on the Instabox Free plan—see [Section 3 (Instabox Free Plan)](#3-instabox-free-plan).
+- **`ORB_TYPE ... is unavailable on the current plan` or `Set AOI_AUTO_SUSPEND=30m`**: You are on the Instabox Free plan—see [Section 3](#3-instabox-free-plan--multi-key-auto-fallback).
 - **Permission / 403 error during `image sync` or `pause`**: Your `INSTABOX_API_KEY` is missing `images:write` or `images:delete`. Recreate it with all 6 scopes listed in [Section 1.2](#12-instabox_api_key-from-instabox).
 - **Duplicate/conflicting orb events**: Ensure only **one** provider process is running for a given `AMP_ORB_PROVIDER_TOKEN`.
 
